@@ -1,0 +1,92 @@
+# Automatic enrollment on a dedicated static Testnet miner. Layer last.
+# Keep probe receivers inside the worker and the CUDA prover off the network.
+services:
+  worker:
+    depends_on: !override
+      backend:
+        condition: service_healthy
+      gpu-inventory:
+        condition: service_healthy
+      gpu-prover:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        marker=/data/gpu-probe-entry-released
+        released=/run/flop-gpu-probe/entry-released
+        if [ -L "$$marker" ]; then
+          test "$$(readlink "$$marker")" = "$$released"
+        elif [ -f "$$marker" ]; then
+          # Preserve the prior overlay's release on upgrades.
+          touch "$$released"
+        else
+          ln -s "$$released" "$$marker"
+        fi
+        exec node /repo/sdk/miner-worker/miner-worker.mjs "$$@"
+      - gpu-probe-entry
+    environment:
+      GPU_PROBE_SHADOW_PORT: "18700"
+      GPU_PROBE_SHADOW_AUTO: "1"
+      GHOST_MAILBOX_URL: https://mailbox.testnet.flop.network
+      GPU_PROBE_SHADOW_DEVICES: ${GPU_PROBE_SHADOW_DEVICES:?list the selected CUDA indices}
+      GPU_PROBE_SHADOW_ENTRY_WAIT_MS: "300000"
+    volumes:
+      - prover-sockets:/run/flop-prover:ro
+      - gpu-probe-gate:/run/flop-gpu-probe
+
+  backend:
+    # A running container owns the Compose DNS name; no model starts until the worker releases it.
+    # The worker's TCP check still refuses entry if this backend was already released or is ambiguous.
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        test -d /run/flop-gpu-probe
+        touch /tmp/flop-gpu-probe-gate-ready
+        while [ ! -f /run/flop-gpu-probe/entry-released ]; do sleep 1; done
+        exec python3 -u /opt/flop-toploc/service.py
+    volumes:
+      - gpu-probe-gate:/run/flop-gpu-probe:ro
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/flop-gpu-probe-gate-ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  gpu-prover:
+    image: ${GPU_PROBE_IMAGE:?pin the CUDA prover by digest}
+    init: true
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    environment:
+      GPU_PROBE_SHADOW_DEVICES: ${GPU_PROBE_SHADOW_DEVICES:?list the selected CUDA indices}
+    volumes:
+      - prover-sockets:/run/flop-prover
+    tmpfs:
+      - /tmp:size=512m
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, pathlib, sys;
+          sys.exit(not all(pathlib.Path(f'/run/flop-prover/gpu-{d}.sock').is_socket()
+          for d in os.environ['GPU_PROBE_SHADOW_DEVICES'].split(',')))
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  prover-sockets:
+  gpu-probe-gate:

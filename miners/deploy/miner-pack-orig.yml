@@ -1,0 +1,94 @@
+# FLOP Testnet GPU miner: the miner-worker serving Mode-A compute-channel sessions. Add
+# docker-compose.backend.yml to run the vLLM TOPLOC backend on this host's GPU.
+#   GPU.ai VM or any Docker GPU host:
+#     docker compose --env-file miner-01.env -f docker-compose.miner.yml -f docker-compose.backend.yml up -d
+#   Worker only, backend elsewhere (OPENAI_BASE_URL):
+#     docker compose --env-file miner-01.env -f docker-compose.miner.yml up -d
+# The worker dials the public Testnet RPC and mailbox; the gateway dials its public HTTPS
+# session endpoint (docker-compose.tls.yml). See README.md.
+name: ${COMPOSE_PROJECT_NAME:-flop-miner}
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+services:
+  worker:
+    image: ${FLOP_WORKER_IMAGE:?pin ghcr.io/flop-labs/flop-core/miner-worker as vX.Y.Z@sha256:...}
+    restart: unless-stopped
+    command: ["--rpc", "${FLOP_RPC:?comma-separated ws:// endpoints}", "--signer-file", "/run/flop/miner-signer"]
+    environment:
+      MINER_BACKEND: openai
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-http://backend:8000/v1}
+      INFERENCE_API_KEY: ${INFERENCE_API_KEY:?set backend bearer token}
+      MINER_MODEL: ${MODEL_NAME:?set the served model}
+      # The model id agents request and the gateway allowlist entry carries; empty falls back to
+      # MINER_MODEL, which the gateway catalog rejects unless it is a lowercase owner/model slug.
+      OPENROUTER_MODEL_SLUG: ${OPENROUTER_MODEL_SLUG:-}
+      SESSION_OFFER_INDEXER_URL: ${SESSION_OFFER_INDEXER_URL:-}
+      SESSION_OFFER_INTERVAL_MINUTES: ${SESSION_OFFER_INTERVAL_MINUTES:-5}
+      SESSION_OFFER_MAX_TURNS: ${SESSION_OFFER_MAX_TURNS:-}
+      SESSION_OFFER_MAX_DURATION_SECONDS: ${SESSION_OFFER_MAX_DURATION_SECONDS:-}
+      SESSION_OFFER_MIN_ESCROW_FLOP: ${SESSION_OFFER_MIN_ESCROW_FLOP:-}
+      SESSION_OFFER_ON_DEMAND: ${SESSION_OFFER_ON_DEMAND:-}
+      # Sessions the per-channel capacity rate must fit: rate = calibrated cap / this (empty: 4).
+      MINER_MAX_CONCURRENT_SESSIONS: ${MINER_MAX_CONCURRENT_SESSIONS:-}
+      MODEL_HASH: ${MODEL_HASH:?set the on-chain model_hash registered on this network}
+      MODEL_PRECISION: ${MODEL_PRECISION:-BF16}
+      DECODE_POLICY_HASH: ${DECODE_POLICY_HASH:?set the decode policy hash}
+      TOPLOC_ENABLED: "true"
+      TOPLOC_PRECISION: ${TOPLOC_PRECISION:-bf16}
+      TOPLOC_LAYER_INDEX: "4294967295"
+      SESSION_PORT: "8645"
+      SESSION_CHAIN: "1"
+      SESSION_COMMIT_IDS: "1"
+      SESSION_AUTH_TOKEN: ${SESSION_AUTH_TOKEN:?set a bearer token for the gateway allowlist}
+      # Software session key for these non-TEE miners, independent of the account signer.
+      MINER_ENCLAVE_KEY_FILE: /run/flop/miner-session-key
+      # Deprecated and ignored: session DA goes to the providers assigned on chain.
+      DA_URL: ${DA_URL:-}
+      WORKER_NAME: ${WORKER_NAME:-testnet-miner}
+      # Ghost answerer: polls the edge mailbox and answers the issuer's calibration jobs. Empty
+      # GHOST_MAILBOX_URL turns it off, and then the miner never calibrates.
+      GHOST_MAILBOX_URL: ${GHOST_MAILBOX_URL:-}
+      # Off the tailnet: the worker advertises https://<SESSION_PUBLIC_HOST> to the mailbox (#3431).
+      SESSION_PUBLIC_HOST: ${SESSION_PUBLIC_HOST:-}
+      # Its X25519 key, published signed to the mailbox, where the issuer enrols it (README step 5).
+      # It lives in worker-data: `down -v` destroys it, and the worker then publishes a new one.
+      GHOST_KEY_FILE: ${GHOST_KEY_FILE:-/data/ghost-x25519.json}
+      GHOST_POLL_MS: ${GHOST_POLL_MS:-2000}
+      # Encrypted audit evidence store (docs/verification/hermes-qwen3-audit-contract.md). Paid
+      # TOPLOC readiness needs it (#3972): without it /session/info stays is_ready=false. It also
+      # enables audit handoff and keeps encrypted turns and retirement bundles under
+      # worker-data:/data/audit-evidence until the operator deletes them.
+      SESSION_AUDIT_EVIDENCE_DIR: /data/audit-evidence
+      SESSION_AUDIT_EVIDENCE_KEY_FILE: /run/flop/audit-evidence-key
+    ports:
+      - "${SESSION_BIND_IP:?set 127.0.0.1 and front it with tailscale serve}:${SESSION_HOST_PORT:-8645}:8645"
+    volumes:
+      - worker-data:/data
+      # Root-owned, mode 0600 on the host: the worker runs as root and rejects any other owner.
+      - type: bind
+        source: ${MINER_SIGNER_FILE:?set the host path of the miner seed file}
+        target: /run/flop/miner-signer
+        read_only: true
+      - type: bind
+        source: ${MINER_ENCLAVE_KEY_FILE:?set the host path of the non-TEE session seed file}
+        target: /run/flop/miner-session-key
+        read_only: true
+        bind:
+          create_host_path: false
+      # 32-byte hex key, created once and never rotated: root-owned mode 0600 in a root-owned
+      # mode 0700 directory (the worker runs as root and refuses any other owner or mode).
+      - type: bind
+        source: ${SESSION_AUDIT_EVIDENCE_KEY_FILE:?set the host path of the private audit encryption key}
+        target: /run/flop/audit-evidence-key
+        read_only: true
+        bind:
+          create_host_path: false
+    logging: *logging
+
+volumes:
+  worker-data:

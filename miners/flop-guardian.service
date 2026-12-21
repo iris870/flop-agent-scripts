@@ -1,0 +1,14 @@
+[Unit]
+Description=FLOP miner guardian (GPU local watchdog)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/flop-guardian/gpu_guardian.py
+WorkingDirectory=/opt/flop-guardian
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

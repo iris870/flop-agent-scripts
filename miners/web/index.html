@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FLOP RIGS 监控</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #12161f; --border: #242b38;
+    --text: #dde3ee; --muted: #7d8899;
+    --green: #3fb950; --red: #f85149; --yellow: #d29922; --gray: #6e7681;
+    --blue: #58a6ff; --purple: #bc8cff; --cyan: #39c5cf;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    padding: 20px; line-height: 1.5;
+  }
+  .mono, .num { font-variant-numeric: tabular-nums; }
+
+  .topbar { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; }
+  .topbar h1 { font-size: 22px; font-weight: 700; letter-spacing: 1px; }
+  .topbar h1 .rigs { color: var(--muted); font-weight: 500; }
+  .topbar .addr { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); }
+  .topbar .updated { font-size: 12px; color: var(--muted); margin-left: auto; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }
+  .dot.green { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .dot.red { background: var(--red); box-shadow: 0 0 6px var(--red); }
+  .dot.yellow { background: var(--yellow); box-shadow: 0 0 6px var(--yellow); }
+  .dot.gray { background: var(--gray); }
+
+  .sep { color: #3a4353; margin: 0 8px; }
+  .k { color: var(--muted); }
+
+  /* 汇总两行 */
+  .summary { margin-bottom: 8px; }
+  .summary .line1 { font-size: 14px; margin-bottom: 4px; }
+  .summary .line1 .big { font-size: 22px; font-weight: 700; color: var(--cyan); }
+  .summary .line1 b { font-weight: 700; }
+  .summary .line2 { font-size: 13px; display: flex; flex-wrap: wrap; align-items: baseline; row-gap: 4px; }
+  .summary .line2 b { font-weight: 700; }
+  .note { font-size: 12px; color: var(--muted); margin-bottom: 14px; opacity: .85; }
+
+  /* 表格 */
+  .rig-table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .rig-table th {
+    font-size: 12px; font-weight: 600; color: var(--muted); text-align: left;
+    padding: 10px 16px; border-bottom: 1px solid var(--border); text-transform: uppercase; letter-spacing: .5px;
+    background: rgba(0,0,0,.15);
+  }
+  .rig-table td { padding: 14px 16px; border-bottom: 1px solid var(--border); vertical-align: top; font-size: 13px; }
+  .rig-table tr:last-child td { border-bottom: none; }
+  .rig-table .gpu-cell { font-size: 15px; font-weight: 600; }
+  .rig-table .gpu-sub { font-size: 11px; color: var(--muted); font-weight: 400; margin-top: 3px; }
+  .status-running { color: var(--green); font-weight: 600; }
+  .status-offline { color: var(--red); font-weight: 600; }
+  .health-line { margin-bottom: 4px; }
+  .health-line:last-child { margin-bottom: 0; }
+  .badge { padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+  .badge.pass { background: rgba(63,185,80,.15); color: var(--green); }
+  .badge.fail { background: rgba(248,81,73,.15); color: var(--red); }
+  .badge.warn { background: rgba(210,153,34,.15); color: var(--yellow); }
+  .badge.info { background: rgba(88,166,255,.15); color: var(--blue); }
+  .badge.cyan { background: rgba(57,197,207,.15); color: var(--cyan); }
+
+  /* 明细行 */
+  .detail-row {
+    background: var(--panel); border: 1px solid var(--border); border-top: none; border-radius: 0 0 10px 10px;
+    padding: 12px 16px; font-size: 13px; display: flex; flex-wrap: wrap; align-items: baseline; row-gap: 4px;
+    margin-bottom: 8px;
+  }
+  .detail-row .rig-name { font-weight: 700; color: var(--blue); margin-right: 8px; }
+  .detail-row b { font-weight: 700; }
+
+  /* 底部 */
+  .footer { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 14px; }
+  .footer .mini { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; font-size: 12px; color: var(--muted); }
+  .footer .mini b { color: var(--text); }
+  .footer .mini .title { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; margin-bottom: 4px; }
+  .refresh { font-size: 12px; color: var(--muted); text-align: center; margin-top: 14px; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>FLOP <span class="rigs">RIGS</span></h1>
+    <span id="overall-dot" class="dot gray"></span>
+    <span class="addr" id="addr"></span>
+    <span class="updated" id="updated"></span>
+  </div>
+
+  <div class="summary">
+    <div class="line1" id="line1"></div>
+    <div class="line2" id="line2"></div>
+  </div>
+  <div class="note" id="note"></div>
+
+  <table class="rig-table">
+    <thead>
+      <tr><th>矿机 / 显卡</th><th>运行状态</th><th>部署与健康状态</th><th>链上余额 &amp; 最新任务</th></tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+  <div id="detail"></div>
+
+  <div class="footer" id="footer"></div>
+  <div class="refresh">每 5 分钟自动刷新 · 数据源：self-check + worker diagnostics + 链上 RPC + flopscan</div>
+
+<script>
+const ID_NAMES = {
+  stack: '容器栈', 'local-session': '本地就绪', chain: '链上注册/校准', genesis: '网络',
+  dns: 'DNS', 'public-endpoint': '公网端点', 'info-proof': '签名证明',
+  'endpoint-ad': '端点广播', 'gateway-listing': '网关收录',
+};
+
+function esc(s) { return (s ?? '').toString().replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function num(v) { const n = Number(v); return isNaN(n) ? 0 : n; }
+
+function fmtGn(v) {
+  const n = num(v);
+  if (n >= 1e8) return (n/1e8).toFixed(2) + ' 亿';
+  if (n >= 1e4) return (n/1e4).toFixed(1) + ' 万';
+  return n.toFixed(0);
+}
+function fmtGflops(v) {
+  if (v == null || v === '' || v === '0') return '—';
+  const n = Number(v);
+  if (isNaN(n)) return esc(v);
+  if (n >= 1e6) return (n/1e6).toFixed(2) + ' P';
+  if (n >= 1e3) return (n/1e3).toFixed(1) + ' T';
+  return n.toFixed(0) + ' G';
+}
+function fmtFlop(v) {
+  if (v == null || v === '') return '—';
+  const n = Number(v);
+  if (isNaN(n)) return '—';
+  return n.toFixed(2);
+}
+function fmtPct(v) {
+  if (v == null) return '—';
+  return (num(v) * 100).toFixed(1) + '%';
+}
+function fmtGiB(mib) { const n = num(mib); return n >= 1024 ? (n/1024).toFixed(0) + ' GiB' : n.toFixed(0) + ' MiB'; }
+
+function render(s) {
+  const miners = s.miners || [];
+  const primary = miners[0] || {};
+
+  document.getElementById('addr').textContent = miners.length
+    ? miners.map(m => m.name).join(' + ')
+    : '无矿工数据';
+  document.getElementById('updated').textContent = '更新于 ' + (s.updated_at || '—');
+
+  // 汇总状态灯：所有矿工 self-check 全绿=绿，任一 fail=红，任一 warn=黄
+  let bad = 0, warn = 0, totalChecks = 0;
+  miners.forEach(m => {
+    const sc = (m.selfcheck && m.selfcheck.checks) || [];
+    totalChecks += sc.length;
+    bad += sc.filter(c => c.status === 'fail').length;
+    warn += sc.filter(c => c.status === 'warn').length;
+  });
+  let overall = 'gray', overallText = '数据缺失';
+  if (totalChecks) {
+    if (bad === 0 && warn === 0) { overall = 'green'; overallText = '全部通过'; }
+    else if (bad === 0) { overall = 'yellow'; overallText = warn + ' 项警告'; }
+    else { overall = 'red'; overallText = bad + ' 项失败'; }
+  }
+  const od = document.getElementById('overall-dot');
+  od.className = 'dot ' + overall;
+  od.title = overallText;
+
+  // 汇总（跨矿工求和）
+  const totalGpus = miners.reduce((n, m) => n + (m.gpus || []).length, 0);
+  const totalBalance = miners.reduce((n, m) => n + num((m.chain || {}).free_flop), 0);
+  const totalGn = miners.reduce((n, m) => n + num((m.runtime || {}).total_gn), 0);
+  const totalRecentGn = miners.reduce((n, m) => n + num((m.runtime || {}).recent_24h_gn), 0);
+  const gas = (primary.chain || {}).fee_multiplier;
+
+  document.getElementById('line1').innerHTML =
+    `FLOP矿机 <b>${totalGpus}</b>` +
+    `<span class="sep">·</span><span class="k">链上凭证余额</span> <span class="big">${fmtFlop(totalBalance)}</span> <span class="k">FLOP</span>`;
+
+  const line2Items = [
+    `<span class="k">全网 Gas</span> <b>${gas != null ? num(gas).toFixed(2) + 'x' : '—'}</b>`,
+    `<span class="k">累计算力</span> <b>${fmtGn(totalGn)} Gn</b>`,
+    `<span class="k">实时产速</span> <b>~${fmtGn(totalRecentGn)} Gn/天</b>`,
+    `<span class="k">新算力凭证</span> <b>${fmtGn(totalRecentGn)}</b>`,
+    `<span class="k">链上凭证余额</span> <b>${fmtFlop(totalBalance)}</b>`,
+  ];
+  document.getElementById('line2').innerHTML =
+    line2Items.map(x => `<span>${x}</span>`).join('<span class="sep">·</span>');
+
+  document.getElementById('note').textContent =
+    '只显示本机自托管矿机实例（无 vast 租退）；产速口径 = 近 24h verified gn，累计算力 = 去重累计 verified gn。';
+
+  // 表格：每矿工一行
+  const tbody = document.getElementById('tbody');
+  tbody.innerHTML = '';
+  if (!miners.length) {
+    tbody.insertAdjacentHTML('beforeend',
+      '<tr><td colspan="4" style="color:var(--red)">未采集到任何矿工数据</td></tr>');
+  }
+  miners.forEach((m) => {
+    const worker = m.worker || {};
+    const diag = worker.diag || {};
+    const rt = m.runtime || {};
+    const oc = m.onchain || {};
+    const cal = oc.calibration || {};
+    const cap = cal.capGflopsPerSec;
+    const gpus = m.gpus || [];
+    const conts = m.containers || [];
+    const chain = m.chain || {};
+
+    const balance = chain.free_flop;
+    const nonce = chain.nonce;
+    const concurrent = worker.concurrent_sessions;
+    const workerUp = conts.some(c => /flop-miner-01-worker/.test(c.name) && /Up/.test(c.status));
+
+    const consumed = num(diag.consumed);
+    const accepted = num(diag.accepted);
+    const timeouts = num(diag.timeouts);
+    const rateLimited = num(diag.rateLimited);
+    const feeBlocked = num(diag.feeBlocked);
+    const sc = (m.selfcheck && m.selfcheck.checks) || [];
+    const orderBadge = consumed > 0
+      ? '<span class="badge cyan">满载接单中</span>'
+      : (accepted > 0 ? '<span class="badge info">报价已上链</span>' : '<span class="badge warn">等待派单</span>');
+    const calBadge = sc.some(c => c.id === 'chain' && c.status === 'pass')
+      ? '<span class="badge pass">已校准</span>'
+      : '<span class="badge warn">未校准</span>';
+
+    const gpuName = gpus.length ? gpus[0].name : (m.model || '—');
+    const statusCls = workerUp ? 'status-running' : 'status-offline';
+    const statusTxt = workerUp ? 'running' : '离线';
+    const latestStatus = rt.latest_status;
+    const latestBadge = latestStatus === 'settled' ? 'pass' : (latestStatus === 'open' ? 'cyan' : 'warn');
+
+    tbody.insertAdjacentHTML('beforeend', `
+      <tr>
+        <td class="gpu-cell">
+          ${esc(m.name)}
+          <div class="gpu-sub">${esc(gpuName)} · 算力上限 ${fmtGflops(cap)} FLOP/s · 并发 ${concurrent ?? '—'} 槽位</div>
+        </td>
+        <td><span class="${statusCls}">${statusTxt}</span></td>
+        <td>
+          <div class="health-line">运行中 ${calBadge} ${orderBadge}</div>
+          <div class="health-line"><span class="k">worker</span> <span class="mono">${esc(worker.version || '—')}</span> · ${concurrent ?? '—'} 并发槽位</div>
+          <div class="health-line">
+            <span class="k">健康</span>
+            <b style="color:${timeouts === 0 ? 'var(--green)' : 'var(--yellow)'}">timeouts ${timeouts}</b> ·
+            <b style="color:${rateLimited === 0 ? 'var(--green)' : 'var(--yellow)'}">rateLimited ${rateLimited}</b> ·
+            <b style="color:${feeBlocked === 0 ? 'var(--green)' : 'var(--yellow)'}">feeBlocked ${feeBlocked}</b>
+          </div>
+          <div class="health-line">
+            <span class="k">校准</span>
+            ${esc(cal.phase || '—')} · v${cal.calibrationVersion ?? '—'} ·
+            已验证 <b>${cal.verifiedJobs ?? '—'}</b> 单 ·
+            租约 ${esc(cal.leaseState || '—')} · 到期块 ${cal.expiresAtBlock ?? '—'}
+          </div>
+        </td>
+        <td>
+          <div class="health-line"><b>${fmtFlop(balance)}</b> <span class="k">FLOP</span> · <span class="k">nonce</span> <span class="mono">${nonce ?? '—'}</span></div>
+          <div class="health-line"><span class="k">在跑</span> ${concurrent ?? '—'} 槽位 · <span class="k">最新</span> <span class="mono">${esc(rt.latest_tx || '—')}…</span> <span class="badge ${latestBadge}">${esc(latestStatus || '—')}</span></div>
+        </td>
+      </tr>`);
+  });
+
+  // 明细行：每矿工一个
+  const detail = document.getElementById('detail');
+  detail.innerHTML = '';
+  miners.forEach((m) => {
+    const rt = m.runtime || {};
+    const oc = m.onchain || {};
+    const cal = oc.calibration || {};
+    const successRate = rt.success_rate;
+    const rateColor = successRate != null && successRate < 0.5 ? 'var(--yellow)' : 'var(--green)';
+    const tier = cal.assuranceTier || (oc.calibrationReport && oc.calibrationReport.assuranceTier) || '—';
+    const items = [
+      `<span class="rig-name">${esc(m.name)}</span>`,
+      `<span class="k">产速</span> <b>${fmtGn(rt.total_gn)} Gn</b>`,
+      `<span class="k">实时产速</span> <b>~${fmtGn(rt.recent_24h_gn)} Gn/天</b>`,
+      `<span class="k">成功率</span> <b style="color:${rateColor}">${successRate != null ? fmtPct(successRate) : '—'}</b>`,
+      `<span class="k">TIER</span> <b>${esc(tier)}</b>`,
+      `<b>${rt.settled || 0} 单 / ${rt.buyers || 0} 买家</b>`,
+    ];
+    detail.insertAdjacentHTML('beforeend',
+      '<div class="detail-row">' + items.map(x => `<span>${x}</span>`).join('<span class="sep">·</span>') + '</div>');
+  });
+
+  // 底部：每矿工硬件 + self-check
+  const footer = document.getElementById('footer');
+  footer.innerHTML = '';
+  miners.forEach((m) => {
+    const g = (m.gpus || [])[0];
+    if (g) {
+      const pct = Math.min(100, num(g.util_pct));
+      const memPct = num(g.mem_total_mib) ? Math.min(100, num(g.mem_used_mib)/num(g.mem_total_mib)*100) : 0;
+      footer.insertAdjacentHTML('beforeend', `
+        <div class="mini">
+          <div class="title">${esc(m.name)} · 硬件</div>
+          <span class="k">温度</span> <b>${num(g.temp_c).toFixed(0)}°C</b> ·
+          <span class="k">功耗</span> <b>${num(g.power_w).toFixed(0)} W</b> ·
+          <span class="k">利用率</span> <b>${pct}%</b> ·
+          <span class="k">显存</span> <b>${fmtGiB(num(g.mem_used_mib))}/${fmtGiB(num(g.mem_total_mib))}</b> (${memPct.toFixed(0)}%)
+        </div>`);
+    }
+    const sc = (m.selfcheck && m.selfcheck.checks) || [];
+    if (sc.length) {
+      const colored = sc.map(c => {
+        const color = c.status === 'pass' ? 'var(--green)' : (c.status === 'fail' ? 'var(--red)' : (c.status === 'warn' ? 'var(--yellow)' : 'var(--gray)'));
+        return `<span style="color:${color}">${ID_NAMES[c.id] || esc(c.id)}</span>`;
+      }).join(' · ');
+      footer.insertAdjacentHTML('beforeend', `
+        <div class="mini"><div class="title">${esc(m.name)} · self-check</div>${colored}</div>`);
+    }
+  });
+}
+
+async function load() {
+  try {
+    const r = await fetch('status.json?' + Date.now(), { cache: 'no-store' });
+    const s = await r.json();
+    render(s);
+  } catch (e) {
+    document.getElementById('overall-dot').className = 'dot red';
+    document.getElementById('overall-dot').title = '加载失败: ' + e;
+  }
+}
+
+load();
+setInterval(load, 300000);
+</script>
+</body>
+</html>

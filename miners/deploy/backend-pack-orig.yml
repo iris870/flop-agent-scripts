@@ -1,0 +1,97 @@
+# The vLLM TOPLOC backend on this host's GPU, layered on docker-compose.miner.yml. Its model
+# identity is the worker's: both read MODEL_HASH, the modelpack verity root `flop model onboard`
+# registered, and the backend remeasures the mounted checkpoint at start and refuses to serve on
+# any mismatch (infra/miner/vllm-toploc/service.py). A backend given only MODEL_NAME would answer
+# with sha256(MODEL_NAME) and reject every turn the worker sends under the registered hash.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+services:
+  backend:
+    image: ${FLOP_BACKEND_IMAGE:?pin ghcr.io/flop-labs/flop-core/miner-vllm-toploc as vX.Y.Z@sha256:...}
+    restart: unless-stopped
+    environment:
+      INFERENCE_API_KEY: ${INFERENCE_API_KEY:?set backend bearer token}
+      MODEL_NAME: ${MODEL_NAME:?set the served model}
+      MODEL_HASH: ${MODEL_HASH:?set the on-chain model_hash registered on this network}
+      MODEL_DIR: /models/checkpoint
+      TOPLOC_PRECISION: ${TOPLOC_PRECISION:-bf16}
+      DECODE_POLICY: ${DECODE_POLICY:?set the decode policy JSON the channel pins}
+      DECODE_POLICY_HASH: ${DECODE_POLICY_HASH:?set the decode policy hash}
+      # A model larger than one GPU (README "Serve a model across GPUs"). The defaults are the
+      # one-GPU backend's.
+      TENSOR_PARALLEL_SIZE: ${TENSOR_PARALLEL_SIZE:-1}
+      EXPERT_PARALLEL: ${EXPERT_PARALLEL:-false}
+      MAX_MODEL_LEN: ${MAX_MODEL_LEN:-8192}
+      # Unset follows MAX_MODEL_LEN, the same default service.py uses. Set it lower to cap a deployment.
+      MAX_NEW_TOKENS: ${MAX_NEW_TOKENS:-${MAX_MODEL_LEN:-8192}}
+      GPU_MEMORY_UTILIZATION: ${GPU_MEMORY_UTILIZATION:-0.9}
+    # Tensor-parallel ranks exchange tensors through /dev/shm; Docker's 64m is too small for them.
+    shm_size: ${BACKEND_SHM_SIZE:-16g}
+    # Only the worker on this compose network reaches the backend; no host port is published.
+    volumes:
+      - type: bind
+        source: ${MODEL_CHECKPOINT_DIR:?set the host path of the onboarded checkpoint}
+        target: /models/checkpoint
+        read_only: true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    logging: *logging
+
+  # One-shot probe for the worker's display-only GPU declaration (docs/design/gpu-inventory-remark.md):
+  # the worker image has no nvidia-smi, this image has the GPUs. It declares every GPU this stack's
+  # device reservation exposes (count: all, the whole host), not only the ranks the backend uses.
+  # It always exits 0: on failure it leaves no file, and the worker skips the declaration.
+  gpu-inventory:
+    image: ${FLOP_BACKEND_IMAGE:?pin ghcr.io/flop-labs/flop-core/miner-vllm-toploc as vX.Y.Z@sha256:...}
+    restart: "no"
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        rm -f /gpu-inventory/gpus.csv;
+        if nvidia-smi --query-gpu=name,memory.total,pci.device_id --format=csv,noheader,nounits > /gpu-inventory/gpus.csv.tmp;
+        then mv /gpu-inventory/gpus.csv.tmp /gpu-inventory/gpus.csv;
+        else rm -f /gpu-inventory/gpus.csv.tmp; echo "nvidia-smi failed; no GPU declaration this start" >&2;
+        fi; exit 0
+    volumes:
+      - gpu-inventory:/gpu-inventory
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    logging: *logging
+
+  worker:
+    depends_on:
+      backend:
+        condition: service_started
+      gpu-inventory:
+        condition: service_completed_successfully
+    # The worker's model gate measures the backend's own checkpoint from disk instead of
+    # re-downloading it from Hugging Face on every start, and derives the metering arch from its
+    # config.json. Only with a backend on this host: a worker-only host keeps the mirror fetch.
+    environment:
+      MODEL_CHECKPOINT_DIR: /models/checkpoint
+      GPU_INVENTORY_FILE: /gpu-inventory/gpus.csv
+      # In worker-data, so a restart with the same GPUs signs nothing.
+      GPU_INVENTORY_STATE_FILE: /data/gpu-inventory.json
+    volumes:
+      - gpu-inventory:/gpu-inventory:ro
+      - type: bind
+        source: ${MODEL_CHECKPOINT_DIR:?set the host path of the onboarded checkpoint}
+        target: /models/checkpoint
+        read_only: true
+
+volumes:
+  gpu-inventory:

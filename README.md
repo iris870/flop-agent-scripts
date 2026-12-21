@@ -9,6 +9,7 @@ FLOP testnet 挖矿/领水/结算 agent 运行脚本，供代码审查用。敏�
 | `flop_loop.js` | 本机单钱包自动循环（Windows，阿酷腿B，VPN TUN 模式） |
 | `flop_supervisor.py` | 云服务器多钱包选矿主逻辑（主服务器 + 香港腿C 部署） |
 | `collect.py` | 看板数据采集（42 钱包状态 / fee / 矿工供给质量 / 胜率） |
+| `miners/` | **供给端 GPU 矿工**（两矿工 A6000-14B + Ada-32B）部署+运行脚本，见 `miners/README.md` |
 
 ## 脱敏说明
 

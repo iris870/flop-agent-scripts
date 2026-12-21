@@ -468,12 +468,14 @@ def fetch_miners_with_offers():
         s = m.get("sessions_24h") or {}
         _model = m.get("model", "")
         _sr = s.get("settle_rate") or 0
-        # 每模型全网最高 sr（32b 动态门槛用，12-21 grok 建议）
-        if _sr > _MODEL_MAX_SR.get(_model, 0):
+        _settled = s.get("settled") or 0
+        # 每模型全网最高 sr（32b 动态门槛用，12-21 grok 建议）：只统计 settled >= MIN_SETTLED_REGULAR 的矿工，
+        # 防 settled=3、sr=1.0 的极小样本新矿工把天花板抬到 1.0（伪好矿工统计假象，与 pick 阶段 MIN_SETTLED_REGULAR 同源）
+        if _settled >= MIN_SETTLED_REGULAR and _sr > _MODEL_MAX_SR.get(_model, 0):
             _MODEL_MAX_SR[_model] = _sr
         dir_map[m.get("miner", "")] = {
             "settle_rate": _sr,
-            "settled": s.get("settled") or 0,
+            "settled": _settled,
             "model": m.get("model", ""),
             "endpoint": m.get("endpoint", ""),
             "busy": m.get("busy") or False,

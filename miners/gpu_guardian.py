@@ -119,13 +119,16 @@ def http_json(url, timeout=20, retries=2):
 def edge_alert(state, key, condition, text_fn, fire_on_rise=True):
     a = state["alerts"].get(key, {"active": False, "last_fired": 0, "last_cleared": 0})
     now = time.time()
-    if condition and not a["active"]:
-        a["active"] = True
+    if condition:
+        if not a["active"]:
+            a["active"] = True
         if fire_on_rise and now - a.get("last_fired", 0) >= ALERT_COOLDOWN:
             ok = tg_notify(text_fn())
             log(f"ALERT [{key}] {'已推送' if ok else 'TG 推送失败'}")
-            a["last_fired"] = now
-    elif not condition and a["active"]:
+            if ok:
+                a["last_fired"] = now
+            # TG 失败不记 last_fired，下轮冷却到即补发（不再被冷却期吞掉）
+    elif a["active"]:
         a["active"] = False
         a["last_cleared"] = now
     state["alerts"][key] = a
@@ -389,7 +392,7 @@ def startup_summary(state, worker, diag):
     lines = ["🤖 FLOP 矿工守护 bot 已上线（GPU 本地版，只读巡检 + 告警，无自愈）", ""]
     lines.append(f"矿工: {MINER_ADDR[:16]}...")
     lines.append(f"worker 版本: {worker.get('version') or '?'}")
-    lines.append(f"并发档位: {worker.get('concurrent_sessions')}（14B 应 4）")
+    lines.append(f"并发档位: {worker.get('concurrent_sessions')}（14B@48GB 应 1）")
     lines.append(f"fee ceiling: {worker.get('fee_ceiling')}（应 1000）")
     lines.append(f"escrow floor: {'已设 ' + str(worker.get('escrow_floor')) if (worker.get('escrow_floor') and str(worker.get('escrow_floor')).strip()) else '未设（正确）'}")
     d = diag or {}

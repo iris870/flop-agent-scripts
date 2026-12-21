@@ -225,9 +225,13 @@ function render(s) {
     const orderBadge = consumed > 0
       ? '<span class="badge cyan">满载接单中</span>'
       : (accepted > 0 ? '<span class="badge info">报价已上链</span>' : '<span class="badge warn">等待派单</span>');
-    const calBadge = sc.some(c => c.id === 'chain' && c.status === 'pass')
+    const calBadge = cal.phase === 'Active'
       ? '<span class="badge pass">已校准</span>'
-      : '<span class="badge warn">未校准</span>';
+      : cal.phase === 'Calibrating'
+        ? '<span class="badge cyan">校准中</span>'
+        : cal.phase === 'Invalidated'
+          ? '<span class="badge fail">校准作废</span>'
+          : '<span class="badge warn">未校准</span>';
 
     const gpuName = gpus.length ? gpus[0].name : (m.model || '—');
     const statusCls = workerUp ? 'status-running' : 'status-offline';

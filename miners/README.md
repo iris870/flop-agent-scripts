@@ -56,4 +56,4 @@ miners/
 - worker 二进制写死 60s 推理硬超时（`AbortSignal.timeout(6e4)`）、120s child_timeout（结算/激活证明），无 env 可调。
 - 32B-FP8 在无原生 FP8 的卡（A100/Ada）走 Marlin weight-only 反量化，decode 慢 → 结算重放超时。
 - 公共 RPC 对矿工机 IP 做 WSS 新连接限流，限流期禁重启 worker（会从监控误报变真故障）。
-- `collect.py` 无 last-good 兜底，flopscan 单次 503 会把 onchain 整块替换成 error（带 Mozilla/5.0 UA + 退避可缓解）。
+- `collect.py` 已加 last-good 兜底：flopscan 拉取失败时复用上次 status.json 的 onchain 并标 stale（带 Mozilla/5.0 UA + 退避缓解瞬时 503）。

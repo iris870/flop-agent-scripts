@@ -16,7 +16,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, "/root/flop-monitor")
-import collect  # 复用 tg_notify + MINER_ADDR
+import collect  # 复用 tg_notify + PRIMARY_ADDR
 
 BASE = "/root/flop-monitor"
 STATE_FILE = f"{BASE}/keepalive_state.json"
@@ -24,7 +24,7 @@ LOG_FILE = f"{BASE}/keepalive.log"
 
 INTERVAL = 120            # 探活间隔
 FAIL_THRESHOLD = 3        # 连续失败 N 次才告警（防抖动）
-FLOPSCAN = f"https://testnet.flopscan.io/api/miners/{collect.MINER_ADDR}"
+FLOPSCAN = f"https://testnet.flopscan.io/api/miners/{collect.PRIMARY_ADDR}"
 SETTLED_STALL_HOURS = 12  # settled 停更时长阈值（小时）
 
 SSH_ECHO = [

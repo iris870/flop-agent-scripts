@@ -335,8 +335,9 @@ async function fetchMiners() {
     // 过滤：模型匹配 qwen3-8b + minEscrow 下限 + 矿工健康（不忙/广告没过期/延迟低）
     if (dm.model !== MODEL || esc < MIN_ESCROW_FLOOR) continue;
     if (dm.busy || dm.stale_ad || dm.latency_ms > 2000) continue;
-    // 超时率过滤：timed_out/settled > 0.5 的低价促销矿工太烂，剔除
-    if (dm.settled > 0 && dm.timed_out / dm.settled > 0.5) continue;
+    // 超时率过滤已删（12-21 与 supervisor 对齐）：timed_out/settled>0.5 误杀 sr>=0.5 但 timeout 偏高的大吞吐矿工，
+    // 数学上 sr>=0.5 ⇒ settled>=timeout+stuck ⇒ ratio<1.0；真正烧钱的是 settled_no_voucher（voucher 增量<=0 判据），
+    // 已由 tryInference 的 voucher_delta 严格校验兜底，故以 settle_rate 为唯一健康门槛。
     out.push([addr, esc, dm.settle_rate, dm.settled, mh, prec, dm.endpoint]);
   }
   out.sort((a, b) => a[1] - b[1]);
@@ -350,8 +351,17 @@ function minInferBalDynamic() {
   return curFeeMargin + 0.6;
 }
 
+let minerHistory = {};   // 本地矿工成功/失败历史 {addr: {success, fail}}（12-21 与 supervisor 对齐），选矿辅排序用（我们打通过优先）
+let minerCooldown = {};  // 矿工级短冷却 {addr: {until, reason}}（模块级，供 pickMiners 访问；旧版误放 main 局部导致 pickMiners ReferenceError，12-21 修）
+
+function _localScore(addr) {
+  const h = minerHistory[addr];
+  if (!h || h.success + h.fail === 0) return 0;
+  return h.success / (h.success + h.fail);
+}
+
 function pickMiners(miners, balFlop, firstRun = false) {
-  // 返回 Top-4 候选（settle_rate 降序、同 rate minEscrow 升序、预算内），供依次尝试
+  // 返回 Top-4 候选（期望排序 sr 降序 → 本地成功率 → minEscrow 升序、预算内），供依次尝试
   // 剔除矿工级短冷却（offer 竞态/容量满），避免立刻重选刚失败白烧的矿工
   const nowSec = Date.now() / 1000;
   miners = miners.filter(m => !(m[0] in minerCooldown && minerCooldown[m[0]].until > nowSec));
@@ -365,7 +375,8 @@ function pickMiners(miners, balFlop, firstRun = false) {
       ? (m[2] >= FIRST_RUN_MIN_RATE && m[3] >= FIRST_RUN_MIN_SETTLED)
       : (m[2] >= GOOD_MIN_RATE && m[3] >= MIN_SETTLED_REGULAR));
   if (!good.length) return [];
-  good.sort((a, b) => (b[2] - a[2]) || (a[1] - b[1]));
+  // 排序（12-21 与 supervisor L569 对齐）：sr 降序 → 本地成功率（我们打通过优先）→ minEscrow 升序
+  good.sort((a, b) => (b[2] - a[2]) || (_localScore(b[0]) - _localScore(a[0])) || (a[1] - b[1]));
   return good.slice(0, 4);
 }
 
@@ -482,6 +493,9 @@ async function tryInference(miner, balBefore) {
     '--via', 'offer', '--indexer', INDEXER,
     '--max-flop', maxFlop, '--max-tokens', MAX_TOKENS, '--prompt', PROMPT, '--json'];
   if (miner[6]) args.push('--endpoint', miner[6]);
+  // voucher_delta 严格校验（12-21 与 supervisor 对齐）：session run 前查 voucher 基线，settle 后比增量，
+  // 防「settle_tx 成功但 voucher=0 白烧」（矿工不 serve 退款/对账失败 burned 也返回 settle_tx）
+  const vchBefore = await fetchVouchers(WALLET_ADDR);
   const res = runFlop(args, 360000);
   if (res.settle_tx) {
     await new Promise(r => setTimeout(r, 5000));
@@ -490,7 +504,17 @@ async function tryInference(miner, balBefore) {
     const bAfter = balAfter ? Number(balAfter.free) / 1e18 : null;
     const net = bAfter !== null ? bBefore - bAfter : null;
     const vch = await fetchVouchers(WALLET_ADDR);
-    log(`✅ 结算成功 settle_tx=${res.settle_tx.slice(0, 40)} 余额 ${bBefore}->${bAfter} 净支出=${net}${vch ? ` vouchers.agent=${vch.agent}` : ''}`);
+    // voucher 增量判据（12-21 与 supervisor L620 对齐）：delta<=0 = 未产生凭证，拉黑；delta>0 才算真结算
+    let vDelta = null;
+    if (vchBefore && vch && vchBefore.agent != null && vch.agent != null) {
+      vDelta = Number(vch.agent) - Number(vchBefore.agent);
+    }
+    if (vDelta != null && vDelta <= 0) {
+      log(`⛔ 结算存疑：voucher 增量=${vDelta.toFixed(6)} <= 0，矿工未产生结算凭证（不 serve 退款/对账失败 burned），拉黑 ${mAddr.slice(0, 20)}...`);
+      tgNotify(`⛔ FLOP 本机(阿酷) 结算存疑（voucher 零增长，拉黑矿工）\nminer: ${mAddr.slice(0, 24)}...\nescrow: ${maxFlop} FLOP  净支出: ${net} FLOP\nvoucher 增量: ${vDelta.toFixed(6)}（应 > 0）\nsettle_tx: ${res.settle_tx}`);
+      return { ok: false, blacklist: mAddr };
+    }
+    log(`✅ 结算成功 settle_tx=${res.settle_tx.slice(0, 40)} 余额 ${bBefore}->${bAfter} 净支出=${net}${vch ? ` vouchers.agent=${vch.agent}` : ''}${vDelta != null ? ` (增量=${vDelta.toFixed(6)})` : ''}`);
     appendResult({
       miner: mAddr, escrow: maxFlop, settle_tx: res.settle_tx,
       verified_turns: res.verified_turns, completion_tokens: res.completion_tokens,
@@ -592,7 +616,8 @@ async function main() {
   let hasSettled = !!st.has_settled;
   let settling = st.settling || null;   // timeout 锁 escrow 后回查队列（单钱包单条目）
   const blacklist = Object.assign({}, st.blacklist || {});
-  const minerCooldown = Object.assign({}, st.miner_cooldown || {});
+  Object.assign(minerCooldown, st.miner_cooldown || {});   // 模块级 minerCooldown，pickMiners 依赖它
+  Object.assign(minerHistory, st.miner_history || {});     // 模块级 minerHistory，选矿本地成功率加权用
 
   let miners = [];
   let lastSlow = 0, lastBal = 0;
@@ -730,6 +755,9 @@ async function main() {
             hasSettled = true;
             settleCdUntil = now + SETTLE_CD;   // 1h 冷却
             bal = null;                         // 花掉钱，下轮重查
+            // 本地成功率（12-21 与 supervisor 对齐）：打通过优先，选矿辅排序
+            const mh = minerHistory[miner[0]] || (minerHistory[miner[0]] = { success: 0, fail: 0 });
+            mh.success++;
             break;
           }
           if (r.settling) {
@@ -740,6 +768,8 @@ async function main() {
           anyFailed = true;
           if (r.blacklist) {
             blacklist[r.blacklist] = { ts: new Date().toISOString() };
+            const mh = minerHistory[r.blacklist] || (minerHistory[r.blacklist] = { success: 0, fail: 0 });
+            mh.fail++;
           }
           if (r.offerContended) {
             // offer nonce 已死：矿工短冷却，避免下一轮从陈旧快照立刻重选同一个白烧手续费
@@ -762,7 +792,7 @@ async function main() {
       }
     }
 
-    saveState({ starter_done: starterDone, faucet_cd_until: faucetCdUntil, faucet_backoff_until: faucetBackoffUntil, settle_cd_until: settleCdUntil, has_settled: hasSettled, settling, blacklist, miner_cooldown: minerCooldown });
+    saveState({ starter_done: starterDone, faucet_cd_until: faucetCdUntil, faucet_backoff_until: faucetBackoffUntil, settle_cd_until: settleCdUntil, has_settled: hasSettled, settling, blacklist, miner_cooldown: minerCooldown, miner_history: minerHistory });
 
     await new Promise(r => setTimeout(r, POLL * 1000));
   }

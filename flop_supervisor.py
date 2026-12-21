@@ -55,12 +55,22 @@ IPS = {
 WALLETS = [2, 3, 5, 6, 7, 8, 9, 10, 11, 14, 17, 18, 19, 22, 25, 27, 28, 29, 30, 31]
 
 MODEL = "qwen/qwen3-14b"
-ALLOWED_MODELS = ("qwen/qwen3-14b", "qwen/qwen3-8b", "qwen/qwen3-32b-fp8")  # 12-21 加 32b：32b 赛道 sr 天花板 ~0.6（大模型推理慢/60s超时多，settle_rate 天然低一档），按 14b/8b 的 0.6 门槛等于结构性挡死，故纳入白名单 + per-model 门槛（见 GOOD_MIN_RATE_BY_MODEL）
+ALLOWED_MODELS = ("qwen/qwen3-14b", "qwen/qwen3-8b", "qwen/qwen3-32b-fp8")  # 12-21 加 32b：32b 赛道 sr 天花板 ~0.6（大模型推理慢/60s超时多，settle_rate 天然低一档），按 14b/8b 的 0.6 门槛等于结构性挡死，故纳入白名单 + per-model 门槛（见 _min_rate_for_model）
 GN_PER_TOKEN = {"qwen/qwen3-14b": 30, "qwen/qwen3-8b": 17, "qwen/qwen3-32b-fp8": 66, "qwen/qwen2.5-14b-instruct": 30, "qwen/qwen3-4b": 9, "qwen/qwen3-1.7b": 4}  # 每 token 算力（broker /v1/models gn_per_token 权威，12-21 实测）：voucher=G_n×2e-8，选矿按 sr×gn_per_token 期望排序。32b=66 非 81（81 是矿机侧 per-completion-token 实测，需求端 broker 报价口径是 66）
-# 各模型常规选矿 sr 门槛（12-21 加）：32b 赛道 sr 天花板 ~0.6（全网最高 0.599），
-# 用默认 0.6 会让 32b 永远进不了 good；32b 单独用 0.5（其矿工 settled 1400~2300 高活跃，
-# sr 0.5~0.6 是赛道正常水平非踩线烂矿工）。未列模型回退 GOOD_MIN_RATE。
-GOOD_MIN_RATE_BY_MODEL = {"qwen/qwen3-32b-fp8": 0.5}
+# 各模型常规选矿 sr 门槛：32b 动态（全网最高 sr × 0.85，clamp [0.45, 0.6]），其余固定 GOOD_MIN_RATE。
+# 12-21 初版写死 32b=0.5，grok 审查建议动态化——模型生态变化（官方修超时/矿工换代）后 sr 天花板会漂，
+# 跟随全网实时最高 sr 自适应：天花板涨→门槛涨（防垫底矿工进池），天花板跌→跌到 0.45 下限（不无脑放烂矿工）。
+_MODEL_MAX_SR = {}  # 每模型全网最高 settle_rate（fetch_miners_with_offers 实时刷新）
+
+
+def _min_rate_for_model(model):
+    """32b 赛道 sr 天花板 ~0.6（大模型推理慢/60s 超时多，settle_rate 天然低一档），
+    用 14b/8b 的 0.6 一刀切 = 结构性挡死。门槛 = 全网 32b 最高 sr × 0.85，clamp [0.45, 0.6]。
+    无 32b 数据时回退 0.6（保守 = 不进池）。其余模型回退 GOOD_MIN_RATE。"""
+    if model == "qwen/qwen3-32b-fp8":
+        mx = _MODEL_MAX_SR.get(model, 0.6)
+        return max(0.45, min(0.6, mx * 0.85))
+    return GOOD_MIN_RATE
 MAX_ESCROW = 3.0   # 矿工 minEscrow 上限：>3 锁资金过多；esc<5.88 时 refill 恒=10（min底 2×0.85×esc<10），锁越多越亏
 PREMIUM_FACTOR = 1.5  # 溢价选矿（12-19）：相对最低活价 ×1.5 上限，避开地板价肉搏（bot 秒抢最低价，次低价更可能成交）
 ESCROW_BUFFER = 1.2  # 12-19 路B：下单 escrow 缓冲系数——maxFlop=实时minEscrow×1.2，留 20% 余量挡矿工秒级调价（竞态时 0.5→0.6/1.0→1.2 这类小幅涨价），避免「刚采样 0.5 下单已变 2.0」错位
@@ -145,7 +155,22 @@ STATE = f"{BASE}/flop_supervisor_state.json"
 RESULT = f"{BASE}/flop_supervisor_result.json"
 TG_CFG = os.path.expanduser("~/.config/dhorse/tg.txt")
 FLOP_UNIT = 10 ** 18
-BLACKLIST = {}  # 失败/超时/退款矿工黑名单 {addr: {"reason","ts"}}，持久化到 state
+BLACKLIST = {}  # 失败/超时/退款矿工黑名单 {addr: {"reason","ts"}}，持久化到 state；48h 过期自动放行（12-21 grok 审查建议：好矿工偶发一次对账失败不该永久封死）
+BLACKLIST_TTL = 48 * 3600  # 黑名单过期 48h：过期放行后由 GOOD_MIN_RATE + MIN_SETTLED_REGULAR 门槛重新筛（烂矿工仍被挡、恢复的好矿工重新可选，重评估由门槛天然兜底）
+
+
+def _blacklisted(addr):
+    """黑名单判定：48h 过期自动放行。放行后矿工须重新过 pick 阶段的 sr/settled 门槛
+    （GOOD_MIN_RATE + MIN_SETTLED_REGULAR），烂矿工仍被挡、恢复的好矿工重新可选——
+    即 grok 建议的「过期 + 重评估」，重评估动作由选矿门槛天然兜底，无需另存 settled 基线。"""
+    b = BLACKLIST.get(addr)
+    if not b:
+        return False
+    if time.time() - b.get("ts", 0) < BLACKLIST_TTL:
+        return True  # 未过期，仍拉黑
+    del BLACKLIST[addr]
+    log(f"黑名单矿工 {addr[:16]}... 过期 {BLACKLIST_TTL // 3600}h，重新放行（后续 sr/settled 门槛兜底）")
+    return False
 MINER_HISTORY = {}  # 本地矿工成功/失败历史 {addr: {"success": N, "fail": N}}，持久化到 state，选矿辅排序用（我们打通过优先）
 MINER_COOLDOWN = {}  # 矿工级短冷却 {addr: {"until": ts, "reason": str}}，持久化到 state；offer 竞态/容量满后短冷却该矿工
 RESULT_LOCK = threading.Lock()  # RESULT 文件读-改-写保护（并行 session 完成时并发写）
@@ -441,8 +466,13 @@ def fetch_miners_with_offers():
     dir_map = {}
     for m in d.get("miners", []):
         s = m.get("sessions_24h") or {}
+        _model = m.get("model", "")
+        _sr = s.get("settle_rate") or 0
+        # 每模型全网最高 sr（32b 动态门槛用，12-21 grok 建议）
+        if _sr > _MODEL_MAX_SR.get(_model, 0):
+            _MODEL_MAX_SR[_model] = _sr
         dir_map[m.get("miner", "")] = {
-            "settle_rate": s.get("settle_rate") or 0,
+            "settle_rate": _sr,
             "settled": s.get("settled") or 0,
             "model": m.get("model", ""),
             "endpoint": m.get("endpoint", ""),
@@ -478,7 +508,7 @@ def fetch_miners_with_offers():
         if not dm:
             continue
         # 过滤：模型白名单 + minEscrow 下限 + 非黑名单 + 矿工健康（不忙/广告没过期/延迟低）
-        if dm["model"] not in ALLOWED_MODELS or esc < MIN_ESCROW_FLOOR or addr in BLACKLIST:
+        if dm["model"] not in ALLOWED_MODELS or esc < MIN_ESCROW_FLOOR or _blacklisted(addr):
             continue
         if dm["busy"] or dm["stale_ad"] or dm["latency_ms"] > 2000:
             continue
@@ -557,7 +587,7 @@ def pick_miner_candidates(miners, bal_flop, limit=4, first_run=True, seed=None):
                 if m[2] >= FIRST_RUN_MIN_RATE and m[3] >= FIRST_RUN_MIN_SETTLED]
     else:
         good = [m for m in affordable
-                if m[2] >= GOOD_MIN_RATE_BY_MODEL.get(m[4], GOOD_MIN_RATE)
+                if m[2] >= _min_rate_for_model(m[4])
                 and m[3] >= MIN_SETTLED_REGULAR]
     if not good:
         return []
@@ -719,6 +749,32 @@ def min_infer_bal_dynamic():
     空转钱包在 WALLETS 顺序里占死名额，饿死排在后面余额充足的新钱包（12-20 实测
     wallet-22/30/31 提交 0 次 vs 老钱包空转 75 次）。"""
     return cur_fee_margin + 0.6
+
+
+def current_max_parallel():
+    """高 fee 拥堵期动态降并行度（12-21 grok 建议）：fee >90x 时 3→1。
+    高 fee 时每单手续费 ~1.2 FLOP，3 并发撞竞态/容量满白烧的概率更高，降到 1 减少白烧；
+    fee 回落自动恢复 3。failing 退避（600s）已存在，这是并发维度的额外收紧。"""
+    if cur_fee_mult is not None and cur_fee_mult > 90:
+        return 1
+    return MAX_PARALLEL_SESSIONS
+
+
+def current_cooldown():
+    """结算冷却动态（12-21 grok 建议）：按本地矿工历史成功率调冷却。
+    成功率 >=0.5 → 15min（吞吐优先）；<0.3 → 45min（降频防白烧）；中间/样本<5 → 30min 默认。
+    用 MINER_HISTORY 累计成功率（样本充足后更平滑）。"""
+    tot_s = sum(h.get("success", 0) for h in MINER_HISTORY.values())
+    tot_f = sum(h.get("fail", 0) for h in MINER_HISTORY.values())
+    n = tot_s + tot_f
+    if n < 5:
+        return COOLDOWN_RUN
+    rate = tot_s / n
+    if rate >= 0.5:
+        return 900      # 15min，成功率高缩短冷却堆吞吐
+    if rate < 0.3:
+        return 2700     # 45min，成功率低拉长冷却降频
+    return COOLDOWN_RUN  # 30min 默认
 
 
 def run_inference_retry(n, miners, bal_wei, max_tries=4, first_run=True):
@@ -1097,13 +1153,13 @@ def main():
             settling[n] = info
             log(f"[wallet-{n}] settling 回查未确认（第 {rechk} 次），重挂下轮")
 
-        # 启动：in-flight < 上限 且 距上次启动 >= SESSION_START_GAP 时，最多启动 1 个（错峰）
-        if len(active) < MAX_PARALLEL_SESSIONS and now - last_session_start >= SESSION_START_GAP:
+        # 启动：in-flight < 动态上限 且 距上次启动 >= SESSION_START_GAP 时，最多启动 1 个（错峰）
+        if len(active) < current_max_parallel() and now - last_session_start >= SESSION_START_GAP:
             for n in WALLETS:
                 if n in active or now < infer_backoff_until[n]:
                     continue
                 if bal[n] is not None and bal[n] / FLOP_UNIT >= min_infer_bal_dynamic() \
-                        and now - last_settle[n] >= COOLDOWN_RUN:
+                        and now - last_settle[n] >= current_cooldown():
                     sgate_ok, sgate_reason = spend_gate(full_balance(n))
                     if not sgate_ok:
                         log(f"[wallet-{n}] 花费门拦下: {sgate_reason}")

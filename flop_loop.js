@@ -6,7 +6,7 @@
  *   监控领水(pendingGrants+health 门) -> 监控gas(结算对账) -> 自动结算 -> 24h 冷却循环
  *
  * 运行前提：
- *   1. flop CLI 0.11.1（升级脚本 upgrade_flop.bat 已跑）
+ *   1. flop CLI 0.12.2（升级脚本 upgrade_flop.bat 已跑）
  *   2. VPN TUN 模式（出站 IP <vpn-ip-redacted>）
  *   3. 钱包文件在 %USERPROFILE%\flop\（wallet.json + .passwd + address.txt）
  *
@@ -17,7 +17,7 @@
  *   - Node 进程退出码恒 134（SIGABRT），禁按退出码判失败，读 stdout+stderr
  *   - flop --json 成功走 stdout、失败走 stderr，两个都要读
  *   - 领水成功响应无 ok 字段，判 status==200 且 tx_hash
- *   - runtime 每次升级打挂旧 CLI，启动先查 version>=0.11.1
+ *   - runtime 每次升级打挂旧 CLI，启动先查 version>=0.12.2
  *   - 矿工地址 48 字符 SS58，禁截断
  */
 'use strict';
@@ -31,10 +31,10 @@ const { spawnSync } = require('child_process');
 // ---- 配置 ----
 const HOME = process.env.USERPROFILE || os.homedir();
 const WORK = path.join(HOME, 'flop');
-const FLOP_BIN = path.join(HOME, '.local', 'share', 'flop-cli', '0.11.1', 'node_modules', '.bin', 'flop.cmd');
+const FLOP_BIN = path.join(HOME, '.local', 'share', 'flop-cli', '0.12.2', 'node_modules', '.bin', 'flop.cmd');
 const NODE_DIR = path.join(HOME, 'node22');
 const NODE_EXE = path.join(NODE_DIR, 'node.exe');
-const CLI_JS = path.join(HOME, '.local', 'share', 'flop-cli', '0.11.1', 'node_modules', '@flop-labs', 'cli', 'dist', 'cli.js');
+const CLI_JS = path.join(HOME, '.local', 'share', 'flop-cli', '0.12.2', 'node_modules', '@flop-labs', 'cli', 'dist', 'cli.js');
 
 const NETWORK = 'testnet';
 const MODEL = 'qwen/qwen3-14b';
@@ -99,7 +99,7 @@ const TURNSTILE_PAGE = 'https://starter-check.flop.network/';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0 Safari/537.36';
 const REFILL_MIN_WAIT = 30;   // refill 最小等待（honor retry_after）
 
-const CLI_NM = path.join(HOME, '.local', 'share', 'flop-cli', '0.11.1', 'node_modules');
+const CLI_NM = path.join(HOME, '.local', 'share', 'flop-cli', '0.12.2', 'node_modules');
 
 const LOGF = path.join(WORK, 'flop_loop.log');
 const STATEF = path.join(WORK, 'flop_loop_state.json');
@@ -227,7 +227,7 @@ function checkVersion() {
   }
   const out = ((r.stdout || '') + (r.stderr || '')).trim();
   log(`flop --version => ${out}`);
-  return out.includes('0.11.1');
+  return out.includes('0.12.2');
 }
 
 function checkBalance() {
@@ -591,12 +591,12 @@ async function main() {
 
   // 版本检查
   const vOk = checkVersion();
-  log(`CLI 0.11.1 检查: ${vOk ? 'OK' : 'FAIL（先跑 upgrade_flop.bat）'}`);
+  log(`CLI 0.12.2 检查: ${vOk ? 'OK' : 'FAIL（先跑 upgrade_flop.bat）'}`);
   if (!vOk) process.exit(1);
 
   // @polkadot 检查 + sr25519 pair（领水签名用）
   if (!polkadot) {
-    log(`[WARN] @polkadot 加载失败（CLI 0.11.1 node_modules 缺失？），领水签名不可用`);
+    log(`[WARN] @polkadot 加载失败（CLI 0.12.2 node_modules 缺失？），领水签名不可用`);
   } else if (MNEMONIC) {
     try {
       await polkadot.uc.cryptoWaitReady();

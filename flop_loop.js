@@ -87,6 +87,7 @@ const OFFER_CONTEND_COOLDOWN = 120;   // OfferNonceUsed 矿工冷却（2 分钟�
 const CAPACITY_FULL_COOLDOWN = 900;   // MinerCapacityFullyReserved 矿工冷却（15 分钟）：容量满，反复撞只白烧手续费
 const OPEN_UNKNOWN_COOLDOWN = 900;    // "offer open outcome unknown" 矿工冷却（15 分钟）：open tx 结果未知，等 finality 后余额判真
 const FEE_CONGESTION_FAIL_BACKOFF = 600;  // fee>90x 拥堵期失败退避（10 分钟）：最高手续费档反复撞竞态白烧，降频减少烧钱
+const FEE_HALT_THRESHOLD = 90;      // 高 fee 硬停（12-24 P0 与服务器同步）：单轮 voucher 0.0024 << open fee 1.2，fee>=此值正期望为负，停单止损
 const SETTLING_CHECK_AFTER = 2700;  // settling 回查等待：timeout 锁 escrow 后 maxDuration 1200 块(≈40min)内必有结局，45min 后回查确认 settled/refunded/锁死
 const SETTLING_MAX_RECHECK = 6;     // settling 回查最多重挂次数（voucher/余额查询失败无法判时，超限清标记降级人工核实）
 const FIRST_RUN_MIN_RATE = 0.65;    // 首笔严格门槛：settle_rate 下限（严于常规 GOOD_MIN_RATE=0.6，voucher=0 钱包首笔选烂矿工=必死）
@@ -513,9 +514,17 @@ async function tryInference(miner, balBefore) {
       vDelta = Number(vch.agent) - Number(vchBefore.agent);
     }
     if (vDelta != null && vDelta <= 0) {
-      log(`⛔ 结算存疑：voucher 增量=${vDelta.toFixed(6)} <= 0，矿工未产生结算凭证（不 serve 退款/对账失败 burned），拉黑 ${mAddr.slice(0, 20)}...`);
-      tgNotify(`⛔ FLOP 本机(阿酷) 结算存疑（voucher 零增长，拉黑矿工）\nminer: ${mAddr.slice(0, 24)}...\nescrow: ${maxFlop} FLOP  净支出: ${net} FLOP\nvoucher 增量: ${vDelta.toFixed(6)}（应 > 0）\nsettle_tx: ${res.settle_tx}`);
-      return { ok: false, blacklist: mAddr };
+      // 观察降权（12-24 P1 与服务器同步）：timeout 后矿工 settle / voucher 索引延迟会误杀好矿，
+      // 第一次 delta<=0 只降权（fail+1，选矿本地成功率降），连续 2 次才拉黑。
+      const mh = minerHistory[mAddr] || (minerHistory[mAddr] = { success: 0, fail: 0 });
+      mh.fail += 1;
+      if (mh.fail >= 2) {
+        log(`⛔ 结算存疑（连续 ${mh.fail} 次 voucher 零增长），拉黑 ${mAddr.slice(0, 20)}...：不 serve 退款或对账失败 burned`);
+        tgNotify(`⛔ FLOP 本机(阿酷) 结算存疑（连续 ${mh.fail} 次 voucher 零增长，拉黑矿工）\nminer: ${mAddr.slice(0, 24)}...\nescrow: ${maxFlop} FLOP  净支出: ${net} FLOP\nvoucher 增量: ${vDelta.toFixed(6)}（应 > 0）\nsettle_tx: ${res.settle_tx}`);
+        return { ok: false, blacklist: mAddr };
+      }
+      log(`⚠️ 结算存疑（第 ${mh.fail} 次 voucher 零增长，降权观察，连续 2 次才拉黑）: ${mAddr.slice(0, 20)}... delta=${vDelta.toFixed(6)}`);
+      return { ok: false, failed: true };
     }
     // G_n 反算（12-24 与服务器同步）：凭证=G_n×2e-8，vDelta 是本单链上 mint 增量（单钱包串行），
     // G_n=vDelta/2e-8，上报真实算力产出，闭环验证 prompt/参数改动的凭证收益。
@@ -760,7 +769,8 @@ async function main() {
     }
 
     // 推理：余额够 + reserved==0 + 结算冷却过 + 无待回查 settling（Top-4 候选依次试）
-    if (!settling && bal && Number(bal.free) / 1e18 >= minInferBalDynamic() && Number(bal.reserved) === 0 && now >= settleCdUntil) {
+    // fee 硬停（12-24 P0 与服务器同步）：fee>=90x 完全不启动推理，止损（settling 回查/领水照跑）
+    if (!settling && bal && Number(bal.free) / 1e18 >= minInferBalDynamic() && Number(bal.reserved) === 0 && now >= settleCdUntil && !(curFeeMult !== null && curFeeMult > FEE_HALT_THRESHOLD)) {
       const candidates = pickMiners(miners, Number(bal.free) / 1e18, !hasSettled);
       if (candidates.length) {
         let anyFailed = false;

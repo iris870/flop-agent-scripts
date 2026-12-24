@@ -148,6 +148,16 @@ OFFER_CONTEND_COOLDOWN = 120    # OfferNonceUsed 矿工冷却（2 分钟）：of
 CAPACITY_FULL_COOLDOWN = 900    # MinerCapacityFullyReserved 矿工冷却（15 分钟）：容量满，反复撞只白烧手续费
 OPEN_UNKNOWN_COOLDOWN = 900     # "offer open outcome unknown" 矿工冷却（15 分钟）：open tx 结果未知，等 finality 后余额判真，别立即重试白烧/双锁
 FEE_CONGESTION_FAIL_BACKOFF = 600  # fee>90x 拥堵期失败退避（10 分钟）：最高手续费档反复撞竞态/容量白烧，降频减少烧钱
+# —— 多轮 LongSession（12-24 P2）：同通道多轮累积 G_n，凭证 10-30x 放大（单轮 0.0024 死路）——
+MULTITURN_ENABLED = False        # 多轮开关（默认关）：fee 回落后实测跑通再开
+MULTITURN_MAX_FEE = 50           # 多轮仅在 fee<=此值启用（open fee ~0.6 才划算，多轮放大才有正期望）
+MULTITURN_TURNS = 8              # 多轮轮数（8~12，社区实测 12 轮常见 0.3+ 凭证）
+MULTITURN_SCRIPT = f"{BASE}/flop_multiturn.js"
+MULTITURN_NODE = "/root/.nvm/versions/node/v22.22.2/bin/node"
+MULTITURN_NODE_PATH = "/root/.local/share/flop-cli/0.13.0/node_modules"
+# 注：多轮 SDK 走 wss 直连（不走 proxychains），反女巫 IP 隔离待实测验证（open tx 链上身份为主，IP 影响 faucet 限流）
+# —— 高 fee 硬停阈值（12-24 P0）：单轮 voucher 0.0024 << open fee 1.2，fee>=此值正期望为负，停单止损 ——
+FEE_HALT_THRESHOLD = 90
 NOTIFY_FAUCET_COOLDOWN = 300
 NOTIFY_RECOVER_COOLDOWN = 21600
 ADDR_COOLDOWN = 86400       # 地址 24h 冷却（RATE_LIMITED retry_after≈86000）
@@ -666,16 +676,23 @@ def run_inference(n, miner, min_escrow, endpoint, bal_before, model=MODEL, fail_
             except Exception:
                 voucher_delta = None
         if voucher_delta is not None and voucher_delta <= 0:
-            BLACKLIST[miner] = {"reason": f"settled_no_voucher(delta={voucher_delta:.6f})", "ts": time.time()}
+            # 观察降权（12-24 P1）：timeout 后矿工 settle / voucher 索引延迟会误杀好矿，
+            # 第一次 delta<=0 只降权（fail+1，选矿排序 _local_score 降），连续 2 次才拉黑。
             _h = MINER_HISTORY.setdefault(miner, {"success": 0, "fail": 0})
             _h["fail"] += 1
-            log(f"[wallet-{n}] ⛔ 结算存疑：voucher 增量={voucher_delta:.6f} <= 0，"
-                f"矿工未产生结算凭证（不 serve 退款或对账失败 escrow burned），拉黑矿工 {miner[:20]}...")
-            tg_notify(f"⛔ FLOP wallet-{n} 结算存疑（voucher 零增长，拉黑矿工）\n"
-                      f"miner: {miner[:24]}...\n"
-                      f"escrow: {max_flop} FLOP  净支出: {net} FLOP\n"
-                      f"voucher 增量: {voucher_delta:.6f}（应 > 0）\n"
-                      f"settle_tx: {sres.get('settle_tx', '')}")
+            fail_n = _h["fail"]
+            if fail_n >= 2:
+                BLACKLIST[miner] = {"reason": f"settled_no_voucher_x{fail_n}(delta={voucher_delta:.6f})", "ts": time.time()}
+                log(f"[wallet-{n}] ⛔ 结算存疑（连续 {fail_n} 次 voucher 零增长），拉黑矿工 {miner[:20]}...："
+                    f"不 serve 退款或对账失败 escrow burned")
+                tg_notify(f"⛔ FLOP wallet-{n} 结算存疑（连续 {fail_n} 次 voucher 零增长，拉黑矿工）\n"
+                          f"miner: {miner[:24]}...\n"
+                          f"escrow: {max_flop} FLOP  净支出: {net} FLOP\n"
+                          f"voucher 增量: {voucher_delta:.6f}（应 > 0）\n"
+                          f"settle_tx: {sres.get('settle_tx', '')}")
+            else:
+                log(f"[wallet-{n}] ⚠️ 结算存疑（第 {fail_n} 次 voucher 零增长，降权观察，连续 2 次才拉黑）: "
+                    f"miner={miner[:20]}... delta={voucher_delta:.6f}")
             return "settled_no_voucher", net
         # —— 本单成本拆解（12-24）：链上实测 offer 通道结算 escrow 全额消耗（minerPaid 85% + ValidatorFeeAccrued
         # 14% + AuditFeeEarmarked 1%），不存在「escrow 退回」。net 余额差裹了本轮前置 open 失败的手续费，
@@ -811,6 +828,13 @@ def current_max_parallel():
     return MAX_PARALLEL_SESSIONS
 
 
+def fee_halted():
+    """高 fee 硬停（12-24 P0）：fee>=FEE_HALT_THRESHOLD 时完全停止启动新 session。
+    单轮 voucher=G_n×2e-8≈0.0024 FLOP，open fee≈1.2 FLOP（100x 天花板），正期望为负。
+    降频（600s 退避+并发 3→1）只是少亏，硬停才是止损。settling 回查/领水/看板照跑。"""
+    return cur_fee_mult is not None and cur_fee_mult > FEE_HALT_THRESHOLD
+
+
 def current_cooldown():
     """结算冷却动态（12-21 grok 建议）：按本地矿工历史成功率调冷却。
     成功率 >=0.5 → 15min（吞吐优先）；<0.3 → 45min（降频防白烧）；中间/样本<5 → 30min 默认。
@@ -895,19 +919,40 @@ def run_inference_retry(n, miners, bal_wei, max_tries=4, first_run=True):
     return "failed", None
 
 
-def try_faucet(n, pg):
-    """真空窗领水（走住宅 IP）。返回 (领到水?, 需提醒?)。"""
-    log(f"[wallet-{n}] 真空窗 pg={pg}，发起领水...")
-    res = run_flop(n, ["faucet", "request", "--json"], timeout=120, via_proxy=True)
-    if faucet_ok(res):
-        log(f"[wallet-{n}] ✅ 领水成功: {json.dumps(res, ensure_ascii=False)[:200]}")
-        return True, False, None
-    if res.get("code") == "RATE_LIMITED":
-        wait = min(res.get("retry_after_seconds", 3600), ADDR_COOLDOWN)
-        log(f"[wallet-{n}] RATE_LIMITED 等 {wait}s（地址/IP 冷却）")
-        return False, False, wait
-    log(f"[wallet-{n}] 领水未成功: {json.dumps(res, ensure_ascii=False)[:200]}")
-    return False, True, None
+def run_multiturn_entry(n, miners, bal_wei, turns=MULTITURN_TURNS):
+    """多轮调度入口（12-24 P2，开关默认关）：选矿 top1 → subprocess 调 flop_multiturn.js。
+    返回 (status, net)，与 run_inference_retry 同签名（settled/failed/settling）。
+
+    多轮 = 同通道累积上下文 G_n，凭证 10-30x 放大（单轮 0.0024 死路）。仅 MULTITURN_ENABLED 且
+    fee<=MULTITURN_MAX_FEE 时由主循环调度。注意：多轮 SDK 走 wss 直连（不走 proxychains），
+    反女巫 IP 隔离待实测验证；端到端 settle 待 fee 回落跑通后再开开关。
+    """
+    bal_flop = bal_wei / FLOP_UNIT
+    cands = pick_miner_candidates(miners, bal_flop, limit=1, first_run=False, seed=wallet_addr(n))
+    if not cands:
+        log(f"[wallet-{n}] 多轮：无可用候选矿工")
+        return "failed", None
+    m_addr, m_esc, m_sr, m_settled, m_model, m_ep = cands[0]
+    log(f"[wallet-{n}] 多轮推理: miner={m_addr[:20]}... sr={m_sr:.3f} turns={turns}")
+    pw = open(f"{BASE}/wallet-{n}/.passwd").read().strip()
+    env = dict(os.environ)
+    env["FLOP_KEY_PASSWORD"] = pw
+    env["NODE_PATH"] = MULTITURN_NODE_PATH
+    env["PATH"] = f"{NODE_BIN}:{env.get('PATH', '')}"
+    cmd = [MULTITURN_NODE, MULTITURN_SCRIPT, m_addr, m_ep, f"{BASE}/wallet-{n}/wallet.json", str(turns)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1200, env=env)
+    except subprocess.TimeoutExpired:
+        log(f"[wallet-{n}] 多轮超时（>1200s），返回 failed")
+        return "failed", None
+    out = (r.stdout or "") + "\n" + (r.stderr or "")
+    if "完成" in out or "结算报告" in out:
+        log(f"[wallet-{n}] 多轮结算完成")
+        return "settled", None
+    # 提取失败原因（最后一行 error 信息）
+    tail = out.strip().splitlines()[-1] if out.strip() else ""
+    log(f"[wallet-{n}] 多轮失败: {tail[:200]}")
+    return "failed", None
 
 
 def main():
@@ -1066,57 +1111,8 @@ def main():
         relay_was_ok = relay_ok
         rate_was_ok = rate_ok
 
-        # —— pg 快采样 ——
-        pg = pending_grants()
-        if pg is not None and pg >= 50:
-            log(f"高峰 pg={pg}")
-
-        # —— 真空窗：降频领水 ——
-        # 12 钱包 20-45s 连发已实测触发 RATE_LIMITED ban（wallet-2 20.8h / wallet-8 9.6h）。
-        # 改为：每窗口最多 MAX_FAUCET_PER_WINDOW 个钱包、错峰 180-300s、503 busy 退避 10 分钟。
-        if pg is not None and pg < FAUCET_PG_THRESHOLD:
-            if not in_faucet_window:
-                in_faucet_window = True
-                faucet_window_attempts = 0
-            if faucet_window_attempts < MAX_FAUCET_PER_WINDOW:
-                need = [n for n in WALLETS
-                        if (bal[n] is None or bal[n] / FLOP_UNIT < 0.5)
-                        and now >= faucet_cd_until[n]
-                        and now >= faucet_backoff_until[n]]
-                gate_ok, gate_reason = claim_gate(fetch_health())
-                if not gate_ok:
-                    log(f"领水门拦下（pg={pg} 但 {gate_reason}），本轮不领")
-                    need = []
-                # 余额 0（从没领过）的排前面，wallet-1(有 0.0446 残值死锁)排后面
-                need.sort(key=lambda n: 0 if (bal[n] is None or bal[n] == 0) else 1)
-                n = need[0] if need else None
-                if n is not None:
-                    if bal[n] is None:
-                        b = check_balance(n)
-                        if b is not None:
-                            bal[n] = b
-                            last_bal_check[n] = now
-                    if bal[n] is not None and bal[n] / FLOP_UNIT >= 0.5:
-                        log(f"[wallet-{n}] 已检测到余额，跳过领水")
-                    else:
-                        got, failed, wait = try_faucet(n, pg)
-                        faucet_window_attempts += 1
-                        if got:
-                            bal[n] = None   # 领到水，下轮重查余额
-                        elif wait is not None:
-                            faucet_cd_until[n] = now + wait   # RATE_LIMITED 彻底冷却
-                        else:
-                            # 503 busy 等：该钱包退避 10 分钟，不再同窗口重复撞
-                            faucet_backoff_until[n] = now + FAUCET_BUSY_BACKOFF
-                            log(f"[wallet-{n}] 领水 busy，退避 {FAUCET_BUSY_BACKOFF}s")
-                            if failed and now - last_faucet_notify > NOTIFY_FAUCET_COOLDOWN:
-                                tg_notify(f"🚰 FLOP 领水空窗来了！pendingGrants={pg}（<{FAUCET_PG_THRESHOLD}）\n"
-                                          f"wallet-{n} 走住宅 IP 自动领水 busy，立刻去 https://faucet.flop.network 点 Request")
-                                last_faucet_notify = now
-                                log(f"✅ 已推空窗提醒 (wallet-{n}, pg={pg})")
-                        time.sleep(random.randint(*FAUCET_OP_GAP))
-        else:
-            in_faucet_window = False
+        # —— 真空窗领水已下线（12-24 P0）：官方改异步大队列后 pg 长期 >25，try_faucet 是死代码。
+        # 领水只靠 flop-refill + flop-chatstarter 两个独立进程（各自住宅 IP + 判据）。
 
         # —— 常规：每钱包余额查询（BALANCE_INTERVAL，in-flight 钱包跳过）——
         for n in WALLETS:
@@ -1225,7 +1221,8 @@ def main():
             log(f"[wallet-{n}] settling 回查未确认（第 {rechk} 次），重挂下轮")
 
         # 启动：in-flight < 动态上限 且 距上次启动 >= SESSION_START_GAP 时，最多启动 1 个（错峰）
-        if len(active) < current_max_parallel() and now - last_session_start >= SESSION_START_GAP:
+        # fee 硬停（12-24 P0）：fee>=90x 完全不启动新 session，止损（settling 回查/领水/看板照跑）
+        if not fee_halted() and len(active) < current_max_parallel() and now - last_session_start >= SESSION_START_GAP:
             for n in WALLETS:
                 if n in active or now < infer_backoff_until[n]:
                     continue
@@ -1235,8 +1232,13 @@ def main():
                     if not sgate_ok:
                         log(f"[wallet-{n}] 花费门拦下: {sgate_reason}")
                         continue
-                    active[n] = executor.submit(run_inference_retry, n, miners_cache, bal[n],
-                                                first_run=not has_settled.get(n, False))
+                    # P2 多轮分支（12-24，开关默认关）：MULTITURN_ENABLED 且 fee<=50 走多轮，否则单轮
+                    if MULTITURN_ENABLED and cur_fee_mult is not None and cur_fee_mult <= MULTITURN_MAX_FEE:
+                        active[n] = executor.submit(run_multiturn_entry, n, miners_cache, bal[n])
+                        log(f"[wallet-{n}] 提交多轮推理任务（in-flight={len(active)}/{MAX_PARALLEL_SESSIONS}）")
+                    else:
+                        active[n] = executor.submit(run_inference_retry, n, miners_cache, bal[n],
+                                                    first_run=not has_settled.get(n, False))
                     last_session_start = now
                     log(f"[wallet-{n}] 提交推理任务（并行 in-flight={len(active)}/{MAX_PARALLEL_SESSIONS}）")
                     break   # 每 tick 只启动 1 个，错峰

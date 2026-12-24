@@ -88,6 +88,11 @@ SETTLING_STALE_AGE = 3 * 3600   # settling 状态看板降级阈值：超 3h 未
 # 每 token 算力（broker /v1/models gn_per_token 权威，12-21 实测），与 supervisor GN_PER_TOKEN 同步——算「每模型期望 voucher = sr×gn」
 GN_PER_TOKEN = {"qwen/qwen3-14b": 30, "qwen/qwen3-8b": 17, "qwen/qwen3-32b-fp8": 66,
                 "qwen/qwen2.5-14b-instruct": 30, "qwen/qwen3-4b": 9, "qwen/qwen3-1.7b": 4}
+# mailbox session-offers 索引器（与 supervisor INDEXER 同源），拉各矿工 minEscrow 算「每模型可负担性」
+INDEXER = "https://mailbox.testnet.flop.network"
+MAX_ESCROW = 3.0  # 矿工 minEscrow 上限（与 supervisor MAX_ESCROW 对齐）：>3 锁资金过多、结构不可负担
+ESCROW_CACHE = "/root/flop-agent/escrow_cache.json"  # mailbox 拉取结果的 last-good 缓存（mailbox 时段性 503 时兜底）
+ESCROW_FLOOR = 0.45  # minEscrow 下限（与 supervisor MIN_ESCROW_FLOOR 对齐）：<0.45 是促销/异常尘埃 offer，不算可负担候选
 
 # 每笔链上交易手续费估算（FLOP）。open session 手续费 ≈ fee_multiplier × 0.012，
 # 中位 ~50x 时约 0.55 FLOP（链上事件实测 min 0.397 / max 0.602），reclaim/timeout 更便宜（0.056~0.27）。
@@ -349,6 +354,62 @@ def parse_slow_sample(lines):
     return None
 
 
+def _fetch_miner_escrows():
+    """拉 mailbox session-offers 全量分页，返回 {矿工地址: 最低 minEscrow(FLOP)}。
+
+    Mozilla UA + 指数退避重试——mailbox 歧视自定义 UA（间歇 503），Mozilla 才 0% 503。
+    失败返回空 dict（面板 escrow 列降级为「—」，不影响主流程，不因 mailbox 抖动整卡失效）。
+    """
+    escrow_by_addr = {}
+    offset = 0
+    got_any = False
+    while offset <= 3000:
+        ok = False
+        for attempt in range(5):
+            req = urllib.request.Request(
+                f"{INDEXER}/api/session-offers?limit=100&offset={offset}",
+                headers={"User-Agent": "Mozilla/5.0"})
+            try:
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    o = json.loads(resp.read().decode("utf-8"))
+                ok = True
+                break
+            except Exception:
+                time.sleep(2 + attempt)
+        if not ok:
+            break
+        rows = (o or {}).get("data", []) or []
+        if not rows:
+            break
+        got_any = True
+        for r in rows:
+            of = r.get("offer") or {}
+            a = of.get("miner", "")
+            try:
+                esc = float(of.get("minEscrow") or 0) / 1e18
+            except Exception:
+                esc = 0.0
+            if a and esc >= ESCROW_FLOOR and (a not in escrow_by_addr or esc < escrow_by_addr[a]):
+                escrow_by_addr[a] = esc
+        if not (o or {}).get("pagination", {}).get("hasMore"):
+            break
+        offset += 100
+    if got_any:
+        # 拉到数据（至少部分页）→ 写 last-good 缓存，供下次 mailbox 503 兜底
+        try:
+            with open(ESCROW_CACHE, "w") as f:
+                json.dump(escrow_by_addr, f)
+        except Exception:
+            pass
+        return escrow_by_addr
+    # mailbox 整体 503（时段性抖动）→ 读上次缓存兜底，别让 escrow 列降级成空
+    try:
+        with open(ESCROW_CACHE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
 def collect_miners():
     """实时查矿工目录 API，算全网供给质量概览（与 supervisor 同源 DIRECTORY）。
 
@@ -363,6 +424,7 @@ def collect_miners():
     except Exception as e:
         return {"error": str(e)[:60]}
     miners = d.get("miners", []) or []
+    escrow_by_addr = _fetch_miner_escrows()  # {矿工地址: 最低 minEscrow}，mailbox 抖动时为空 dict 兜底
     rates = []
     by_model = {}
     healthy = 0
@@ -376,9 +438,10 @@ def collect_miners():
         rates.append(sr)
         model = m.get("model", "?")
         by_model[model] = by_model.get(model, 0) + 1
-        det = model_detail.setdefault(model, {"count": 0, "srs": [], "healthy": 0})
+        det = model_detail.setdefault(model, {"count": 0, "srs": [], "healthy": 0, "addrs": []})
         det["count"] += 1
         det["srs"].append(sr)
+        det["addrs"].append(m.get("miner", ""))
         h = (not m.get("busy")) and (not m.get("stale_ad")) and ((m.get("latency_ms") or 9999) <= 2000)
         if h:
             healthy += 1
@@ -396,6 +459,12 @@ def collect_miners():
         med = srs[n // 2] if srs else 0.0
         ge06 = sum(1 for r in srs if r >= GOOD_MIN_RATE)
         gn = GN_PER_TOKEN.get(model, 0)
+        esc_list = sorted([escrow_by_addr[a] for a in det.get("addrs", []) if a in escrow_by_addr])
+        offer_n = len(esc_list)
+        esc_min = round(esc_list[0], 2) if esc_list else None
+        esc_median = round(esc_list[offer_n // 2], 2) if esc_list else None
+        affordable = sum(1 for e in esc_list if e <= MAX_ESCROW)
+        gn_per_flop = round(gn / esc_list[0], 1) if (gn and esc_list and esc_list[0] > 0) else None  # 真实效率：每 FLOP 换多少 gn
         per_model.append({
             "model": model,
             "short": model.split("/")[-1],
@@ -405,9 +474,15 @@ def collect_miners():
             "ge06": ge06,
             "healthy": det["healthy"],
             "gn": gn,
-            "expected": round(med * gn, 1),  # 期望 voucher = sr 中位 × gn
+            "expected": round(med * gn, 1),  # 期望 voucher = sr 中位 × gn（赛道质量参考，非真实效率）
+            "offer_n": offer_n,
+            "esc_min": esc_min,
+            "esc_median": esc_median,
+            "affordable": affordable,
+            "gn_per_flop": gn_per_flop,
         })
-    per_model.sort(key=lambda x: -x["expected"])
+    # 排序：真实效率 gn/FLOP 降序（无 offer 数据的排最后），副键期望 sr×gn
+    per_model.sort(key=lambda x: (x["gn_per_flop"] is None, -(x["gn_per_flop"] or 0), -x["expected"]))
     return {
         "total": len(miners),
         "best_settle_rate": round(best, 4),
@@ -419,7 +494,8 @@ def collect_miners():
         "qwen8b": qwen8b,
         "qwen8b_healthy": qwen8b_healthy,
         "by_model": by_model,
-        "per_model": per_model,   # 变更 C：每模型 sr 分布 + 期望 voucher
+        "per_model": per_model,   # 每模型 sr 分布 + escrow 可负担性 + gn/FLOP 效率
+        "max_escrow": MAX_ESCROW,
     }
 
 
@@ -693,7 +769,7 @@ def detect_local_refill(local_id, today, free):
     return claims
 
 
-HK_HOST = "<host-redacted>"
+HK_HOST = "<hk-host-redacted>"
 HK_PASS_FILE = "/root/workspace/flop-testnet/.hk_ssh_pass"  # 0600，存香港 root 密码（免密登录被审查器拦，改用密码文件）
 
 
@@ -836,12 +912,14 @@ def classify_fail_line(line):
     （no live offer 链下 throw / mailbox 503 / fee 天花板 / RPC 断连）。
     """
     low = line.lower()
+    if "offer open outcome unknown" in low or "reconcile this channel" in low:
+        return "burn"      # open tx 上链结果未知，手续费大概率已烧（fee 照付，escrow 未锁/未建 channel）
     if "offernonceused" in low:
         return "burn"      # offer 被 bot 抢，open tx 上链被 reject，手续费蒸发
     if "minercapacityfullyreserved" in low:
         return "burn"      # 矿工容量满，open tx 上链被 reject，手续费蒸发
     if "cooperative settlement" in low or "reconciliation" in low:
-        return "burn"      # 结算对账失败，escrow burned
+        return "uncertain"  # 结算结果未知，非 escrow burned（官方 #2317: escrow 到期退回，只损手续费）
     if "tx failed" in low or "fundsunavailable" in low:
         return "burn"      # 余额不足，手续费蒸发
     if "no live signed offer" in low:
@@ -862,38 +940,61 @@ def collect_winrate(today):
     结算中 = open 上链成功、escrow 已锁（run_inference 版日志，含全角逗号「timeout，escrow 已锁」，
     每 session 一条；main harvest 的「timeout escrow 锁」是重复日志，不计入防翻倍）。
     失败按烧钱/零开销/不确定分类（classify_fail_line）。
+
+    修正（12-23）：提交与结局（结算成功/结算中/失败）按「每钱包最近一次提交」配对，结局归属到其
+    提交所在日，而非结局行自己的日期。否则跨午夜 session（23:5x 提交、00:0x 结算中）把结算中
+    记到次日却没有对应提交，order_rate=(settled+settling)/submit 破 100%（实测凌晨显示 200%）。
+    主服务器与香港是两个独立日志、独立配对队列（两边的 wallet-N 是不同钱包，不能串）。
+    注：钱包在 session 完成前不会被再次提交（main 循环 active 占位），且 run_inference_retry
+    一个提交最多产出 1 条 settle/settling（settle 即 return），故「最近一次提交」即产生该结局的
+    那次提交。run_inference_retry 的一个提交可产出多条「推理失败」（逐候选重试），但 fail 不参与
+    order_rate，且同属该提交所在日，用 last_submit 归属不串行。
     """
-    submit = settled = settling = no_miner = 0
-    burn = zero = uncertain = 0
-    lines = [l for l in tail(SUP_LOG, n=200000) if l.startswith(f"[{today}")]
-    lines += [l for l in _hk_tail(HK_SUP_LOG, n=200000) if l.startswith(f"[{today}")]
-    for l in lines:
-        if "提交推理任务" in l:
-            submit += 1
-        elif "结算成功 settle_tx" in l:
-            settled += 1
-        elif "推理结算中（timeout，escrow 已锁" in l:
-            settling += 1
-        elif "无可用候选矿工" in l:
-            no_miner += 1
-        elif "推理失败: {" in l:
-            c = classify_fail_line(l)
-            if c == "burn":
-                burn += 1
-            elif c == "zero":
-                zero += 1
-            else:
-                uncertain += 1
-    order_rate = (settled + settling) / submit if submit else 0.0
-    settle_rate = settled / submit if submit else 0.0
+    agg = {"submit": 0, "settled": 0, "settling": 0, "no_miner": 0,
+           "burn": 0, "zero": 0, "uncertain": 0}
+
+    def _feed(lines):
+        last_submit = {}   # wallet -> 最近一次提交的日期(MM-DD)
+        for ln in lines:
+            m = ACTION_RE.search(ln)
+            if not m:
+                continue
+            mmdd, w, text = m.group(1), m.group(5), m.group(6)
+            if "提交推理任务" in text:
+                last_submit[w] = mmdd
+                if mmdd == today:
+                    agg["submit"] += 1
+            elif "结算成功 settle_tx" in text:
+                if last_submit.get(w) == today:
+                    agg["settled"] += 1
+            elif "推理结算中（timeout，escrow 已锁" in text:
+                if last_submit.get(w) == today:
+                    agg["settling"] += 1
+            elif "无可用候选矿工" in text:
+                if mmdd == today:
+                    agg["no_miner"] += 1
+            elif "推理失败: {" in text:
+                c = classify_fail_line(text)
+                if last_submit.get(w) == today:
+                    agg[c] += 1
+            elif "offer open 结果未知" in text:
+                if last_submit.get(w) == today:
+                    agg["burn"] += 1
+
+    _feed(tail(SUP_LOG, n=200000))
+    _feed(_hk_tail(HK_SUP_LOG, n=200000))
+
+    submit = agg["submit"]
+    order_rate = (agg["settled"] + agg["settling"]) / submit if submit else 0.0
+    settle_rate = agg["settled"] / submit if submit else 0.0
     return {
         "submit": submit,
-        "settled": settled,
-        "settling": settling,
-        "no_miner": no_miner,
-        "burn": burn,
-        "zero": zero,
-        "uncertain": uncertain,
+        "settled": agg["settled"],
+        "settling": agg["settling"],
+        "no_miner": agg["no_miner"],
+        "burn": agg["burn"],
+        "zero": agg["zero"],
+        "uncertain": agg["uncertain"],
         "order_rate": round(order_rate, 3),    # 下单开通道率（今日胜率）
         "settle_rate": round(settle_rate, 3),  # 当场结算率（settle_tx 即时确认）
     }

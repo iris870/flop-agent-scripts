@@ -6,7 +6,7 @@
  *   监控领水(pendingGrants+health 门) -> 监控gas(结算对账) -> 自动结算 -> 24h 冷却循环
  *
  * 运行前提：
- *   1. flop CLI 0.12.2（升级脚本 upgrade_flop.bat 已跑）
+ *   1. flop CLI 0.11.1（升级脚本 upgrade_flop.bat 已跑）
  *   2. VPN TUN 模式（出站 IP <vpn-ip-redacted>）
  *   3. 钱包文件在 %USERPROFILE%\flop\（wallet.json + .passwd + address.txt）
  *
@@ -17,7 +17,7 @@
  *   - Node 进程退出码恒 134（SIGABRT），禁按退出码判失败，读 stdout+stderr
  *   - flop --json 成功走 stdout、失败走 stderr，两个都要读
  *   - 领水成功响应无 ok 字段，判 status==200 且 tx_hash
- *   - runtime 每次升级打挂旧 CLI，启动先查 version>=0.12.2
+ *   - runtime 每次升级打挂旧 CLI，启动先查 version>=0.11.1
  *   - 矿工地址 48 字符 SS58，禁截断
  */
 'use strict';
@@ -31,10 +31,10 @@ const { spawnSync } = require('child_process');
 // ---- 配置 ----
 const HOME = process.env.USERPROFILE || os.homedir();
 const WORK = path.join(HOME, 'flop');
-const FLOP_BIN = path.join(HOME, '.local', 'share', 'flop-cli', '0.12.2', 'node_modules', '.bin', 'flop.cmd');
+const FLOP_BIN = path.join(HOME, '.local', 'share', 'flop-cli', '0.11.1', 'node_modules', '.bin', 'flop.cmd');
 const NODE_DIR = path.join(HOME, 'node22');
 const NODE_EXE = path.join(NODE_DIR, 'node.exe');
-const CLI_JS = path.join(HOME, '.local', 'share', 'flop-cli', '0.12.2', 'node_modules', '@flop-labs', 'cli', 'dist', 'cli.js');
+const CLI_JS = path.join(HOME, '.local', 'share', 'flop-cli', '0.11.1', 'node_modules', '@flop-labs', 'cli', 'dist', 'cli.js');
 
 const NETWORK = 'testnet';
 const MODEL = 'qwen/qwen3-14b';
@@ -67,6 +67,8 @@ const INDEXER_LAG_MAX = 5;
 const GOOD_MIN_RATE = 0.6;
 const MIN_SETTLED_REGULAR = 100; // 常规 settled 样本量地板（12-20 与服务器同步）：sr 高但 settled<100 的伪好矿工剔除
 const MIN_ESCROW_FLOOR = 0.45;  // offer minEscrow 下限（12-20 与服务器同步 0.5→0.45）：0.45~0.49 档有高质量矿工，0.5 一刀切误伤导致候选枯竭；<0.45 促销矿工(0.1/0.25/0.4)容量满/timeout 仍剔除
+const MAX_ESCROW = 1.5;   // 矿工 minEscrow 上限（12-24 与服务器同步）：凭证=min(escrow,G_n×2e-8)，escrow 从不钳制凭证，锁越多越亏；1.5 覆盖低档主流矿工，排除 1.5~3.0 高锁档
+const GN_FACTOR = 2e-8;   // 凭证公式（12-16）：voucher(FLOP)=G_n×2e-8，反算 G_n=voucher_delta/2e-8
 const MIN_INFER_BAL = 0.9;     // 【已废弃为绝对下限参考，实际用 minInferBalDynamic()】旧固定底数：fee 低时 0.9 合理，但 fee 100x 时 curFeeMargin 封顶 1.25，余额 1.67 钱包被 0.9 放行却预算 0.42<0.45 确定性无候选空转
 const FEE_MARGIN = 0.65;       // 结算手续费缓冲【静态兜底】，动态值 = fee×0.012（见 FEE_MARGIN_MIN/MAX）
 const FEE_MARGIN_MIN = 0.2;    // 动态下限
@@ -83,6 +85,7 @@ const FAUCET_BUSY_BACKOFF = 600;  // 503 busy 后退避 10 分钟（防 retry-in
 const SETTLE_CD = 3600;       // 结算冷却 1h
 const OFFER_CONTEND_COOLDOWN = 120;   // OfferNonceUsed 矿工冷却（2 分钟）：offer nonce 已死，等矿工挂新 offer
 const CAPACITY_FULL_COOLDOWN = 900;   // MinerCapacityFullyReserved 矿工冷却（15 分钟）：容量满，反复撞只白烧手续费
+const OPEN_UNKNOWN_COOLDOWN = 900;    // "offer open outcome unknown" 矿工冷却（15 分钟）：open tx 结果未知，等 finality 后余额判真
 const FEE_CONGESTION_FAIL_BACKOFF = 600;  // fee>90x 拥堵期失败退避（10 分钟）：最高手续费档反复撞竞态白烧，降频减少烧钱
 const SETTLING_CHECK_AFTER = 2700;  // settling 回查等待：timeout 锁 escrow 后 maxDuration 1200 块(≈40min)内必有结局，45min 后回查确认 settled/refunded/锁死
 const SETTLING_MAX_RECHECK = 6;     // settling 回查最多重挂次数（voucher/余额查询失败无法判时，超限清标记降级人工核实）
@@ -99,7 +102,7 @@ const TURNSTILE_PAGE = 'https://starter-check.flop.network/';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0 Safari/537.36';
 const REFILL_MIN_WAIT = 30;   // refill 最小等待（honor retry_after）
 
-const CLI_NM = path.join(HOME, '.local', 'share', 'flop-cli', '0.12.2', 'node_modules');
+const CLI_NM = path.join(HOME, '.local', 'share', 'flop-cli', '0.11.1', 'node_modules');
 
 const LOGF = path.join(WORK, 'flop_loop.log');
 const STATEF = path.join(WORK, 'flop_loop_state.json');
@@ -227,7 +230,7 @@ function checkVersion() {
   }
   const out = ((r.stdout || '') + (r.stderr || '')).trim();
   log(`flop --version => ${out}`);
-  return out.includes('0.12.2');
+  return out.includes('0.11.1');
 }
 
 function checkBalance() {
@@ -367,7 +370,7 @@ function pickMiners(miners, balFlop, firstRun = false) {
   miners = miners.filter(m => !(m[0] in minerCooldown && minerCooldown[m[0]].until > nowSec));
   if (!miners.length) return [];
   const budget = balFlop - curFeeMargin;
-  const affordable = miners.filter(m => m[1] <= budget);
+  const affordable = miners.filter(m => m[1] <= budget && m[1] <= MAX_ESCROW);
   if (!affordable.length) return [];
   // 首笔（voucher=0）用更严门槛（12-20 与服务器同步）：sr>=0.65 且 settled>=1500，已结算用常规门槛
   const good = affordable.filter(m =>
@@ -514,10 +517,16 @@ async function tryInference(miner, balBefore) {
       tgNotify(`⛔ FLOP 本机(阿酷) 结算存疑（voucher 零增长，拉黑矿工）\nminer: ${mAddr.slice(0, 24)}...\nescrow: ${maxFlop} FLOP  净支出: ${net} FLOP\nvoucher 增量: ${vDelta.toFixed(6)}（应 > 0）\nsettle_tx: ${res.settle_tx}`);
       return { ok: false, blacklist: mAddr };
     }
-    log(`✅ 结算成功 settle_tx=${res.settle_tx.slice(0, 40)} 余额 ${bBefore}->${bAfter} 净支出=${net}${vch ? ` vouchers.agent=${vch.agent}` : ''}${vDelta != null ? ` (增量=${vDelta.toFixed(6)})` : ''}`);
+    // G_n 反算（12-24 与服务器同步）：凭证=G_n×2e-8，vDelta 是本单链上 mint 增量（单钱包串行），
+    // G_n=vDelta/2e-8，上报真实算力产出，闭环验证 prompt/参数改动的凭证收益。
+    const gn = (vDelta != null && vDelta > 0) ? vDelta / GN_FACTOR : null;
+    const gnStr = gn != null ? gn.toFixed(0) : '?';
+    const vdStr = vDelta != null ? vDelta.toFixed(6) : '?';
+    log(`✅ 结算成功 settle_tx=${res.settle_tx.slice(0, 40)} G_n=${gnStr}凭证=${vdStr}FLOP 余额 ${bBefore}->${bAfter} 净支出=${net}${vch ? ` vouchers.agent=${vch.agent}` : ''}${vDelta != null ? ` (增量=${vDelta.toFixed(6)})` : ''}`);
     appendResult({
       miner: mAddr, escrow: maxFlop, settle_tx: res.settle_tx,
       verified_turns: res.verified_turns, completion_tokens: res.completion_tokens,
+      gn, voucher_delta: vDelta,
       balance_before: bBefore, balance_after: bAfter, net_cost: net,
       vouchers: vch || undefined,
       ts: new Date().toISOString(),
@@ -525,7 +534,7 @@ async function tryInference(miner, balBefore) {
     const vchLine = (vch && vch.agent !== undefined)
       ? `\nagent vouchers: ${vch.agent}${vch.miner_inference !== undefined ? ` (miner_inference: ${vch.miner_inference})` : ''}`
       : '';
-    tgNotify(`✅ FLOP 本机(阿酷) 结算成功\nminer: ${mAddr.slice(0, 24)}...\nescrow: ${maxFlop} FLOP\n净支出: ${net} FLOP（escrow 已退回）\nsettle_tx: ${res.settle_tx}\nverified_turns: ${res.verified_turns}\n余额: ${bBefore} -> ${bAfter}${vchLine}`);
+    tgNotify(`✅ FLOP 本机(阿酷) 结算成功\nminer: ${mAddr.slice(0, 24)}...\nescrow: ${maxFlop} FLOP（全额结算：矿工 85% + 协议费 15%）\n净支出: ${net} FLOP\nsettle_tx: ${res.settle_tx}\nverified_turns: ${res.verified_turns}\nG_n: ${gnStr}（凭证 ${vdStr} FLOP）\n余额: ${bBefore} -> ${bAfter}${vchLine}`);
     return { ok: true, net };
   }
   const raw = JSON.stringify(res).slice(0, 300);
@@ -561,6 +570,12 @@ async function tryInference(miner, balBefore) {
     log(`⛔ 拉黑矿工 ${mAddr.slice(0, 20)}...（协作结算对账失败，escrow burned）: ${raw.slice(0, 120)}`);
     return { ok: false, blacklist: mAddr };
   }
+  if (blob.includes('offer open outcome unknown') || blob.includes('reconcile this channel')) {
+    // open 结果未知（open tx 已发出但未等到链上确认）：手续费大概率已烧、escrow 可能锁也可能没锁。
+    // 官方语义 "reconcile at finality"——不立即重试（防双 escrow 锁/双烧手续费），矿工短冷却 + 停止本轮。
+    log(`⚠️ offer open 结果未知（reconcile at finality，暂停本轮防白烧）: ${mAddr.slice(0, 20)}...`);
+    return { ok: false, openUnknown: mAddr };
+  }
   log(`推理失败: ${raw}`);
   return { ok: false, failed: true };
 }
@@ -591,12 +606,12 @@ async function main() {
 
   // 版本检查
   const vOk = checkVersion();
-  log(`CLI 0.12.2 检查: ${vOk ? 'OK' : 'FAIL（先跑 upgrade_flop.bat）'}`);
+  log(`CLI 0.11.1 检查: ${vOk ? 'OK' : 'FAIL（先跑 upgrade_flop.bat）'}`);
   if (!vOk) process.exit(1);
 
   // @polkadot 检查 + sr25519 pair（领水签名用）
   if (!polkadot) {
-    log(`[WARN] @polkadot 加载失败（CLI 0.12.2 node_modules 缺失？），领水签名不可用`);
+    log(`[WARN] @polkadot 加载失败（CLI 0.11.1 node_modules 缺失？），领水签名不可用`);
   } else if (MNEMONIC) {
     try {
       await polkadot.uc.cryptoWaitReady();
@@ -777,6 +792,10 @@ async function main() {
           } else if (r.capacityFull) {
             // 容量满：矿工短冷却（15 分钟），反复撞同一容量满矿工只白烧手续费
             minerCooldown[r.capacityFull] = { until: now + CAPACITY_FULL_COOLDOWN, reason: 'capacity_full' };
+          } else if (r.openUnknown) {
+            // open 结果未知：矿工短冷却 + 停止本轮（不换矿工重试），防双 escrow 锁/双烧手续费
+            minerCooldown[r.openUnknown] = { until: now + OPEN_UNKNOWN_COOLDOWN, reason: 'open_unknown' };
+            break;
           }
           // failed：换下一个矿工，重查余额（open 手续费可能消耗），不足动态门槛停止
           const b = checkBalance();

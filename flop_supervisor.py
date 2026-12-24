@@ -15,7 +15,7 @@ import subprocess, json, time, os, urllib.request, random, threading, hashlib
 from concurrent.futures import ThreadPoolExecutor
 
 BASE = "/root/workspace/flop-testnet"
-FLOP = "/root/.local/share/flop-cli/0.12.2/node_modules/.bin/flop"
+FLOP = "/root/.local/share/flop-cli/0.13.0/node_modules/.bin/flop"
 PC4 = "/usr/bin/proxychains4"
 NODE_BIN = "/root/.nvm/versions/node/v22.22.2/bin"
 INDEXER = "https://mailbox.testnet.flop.network"
@@ -71,7 +71,8 @@ def _min_rate_for_model(model):
         mx = _MODEL_MAX_SR.get(model, 0.6)
         return max(0.45, min(0.6, mx * 0.85))
     return GOOD_MIN_RATE
-MAX_ESCROW = 3.0   # 矿工 minEscrow 上限：>3 锁资金过多；esc<5.88 时 refill 恒=10（min底 2×0.85×esc<10），锁越多越亏
+MAX_ESCROW = 1.5   # 矿工 minEscrow 上限（12-24 3.0→1.5）：凭证=min(escrow,G_n×2e-8)，单轮 G_n≈12万=0.0024 FLOP，escrow 从不钳制凭证，锁越多越亏（结算全额付矿工 85%+协议费 15%，不退）；1.5 覆盖低档 0.45~1.5 主流矿工（qwen3-14b esc 中位 1.25），排除 1.5~3.0 高锁档
+GN_FACTOR = 2e-8   # 凭证公式（12-16 runtime 1014057）：voucher(FLOP)=G_n×2e-8，G_n=gn_per_token×(输入+输出 token)。反算 G_n=voucher_delta/GN_FACTOR
 PREMIUM_FACTOR = 1.5  # 溢价选矿（12-19）：相对最低活价 ×1.5 上限，避开地板价肉搏（bot 秒抢最低价，次低价更可能成交）
 ESCROW_BUFFER = 1.2  # 12-19 路B：下单 escrow 缓冲系数——maxFlop=实时minEscrow×1.2，留 20% 余量挡矿工秒级调价（竞态时 0.5→0.6/1.0→1.2 这类小幅涨价），避免「刚采样 0.5 下单已变 2.0」错位
 HIGH_MODEL = "qwen/qwen2.5-14b-instruct"   # 厚钱包大额矿工池（8.3 escrow，settle 91%+，timeout 5%，vs 低门槛池被全网挤爆 timeout 20%+）——已由 HIGH_BAL_THRESHOLD=inf 停用
@@ -134,6 +135,7 @@ SETTLING_MAX_RECHECK = 6       # settling 回查最多重挂次数（voucher/余
 cur_fee_margin = FEE_MARGIN  # 运行时动态手续费（模块级全局，main 里慢采样刷新）
 cur_fee_mult = None          # 运行时 fee 倍数（模块级全局，慢采样/决策时刷新）
 _last_fee_fetch = 0.0        # 上次决策时实时 fee 查询时间戳
+cur_open_fee = None           # 运行时 open 手续费精确预估（fee×0.012 无 buffer），结算汇报拆账用（12-24）
 SETTLE_RATE_RECOVER = 0.8
 COOLDOWN_RUN = 1800         # 每钱包成功结算后冷却（12-19 路B：1h→30min，堆吞吐——22% 成功率下缩短冷却提高绝对成功次数，先保守 30min）
 MAX_PARALLEL_SESSIONS = 3   # 并行 session 数上限（12-19 路B 3→5→回退 3：提并发在 offer 竞态是负优化——5钱包并发选同一矿工打满容量 MinerCapacityFullyReserved 暴增 + 并发拉 mailbox 触发 503；配合 fetch_fresh_miners 双检锁，3 并发已够）
@@ -144,6 +146,7 @@ MAX_FAUCET_PER_WINDOW = 2   # 每个真空窗最多 2 个钱包尝试领水（12
 INFER_FAIL_BACKOFF = 30     # 推理失败后退避（12-19 阶段1：300→30s——有 fetch_fresh_miners 下单前实时刷新，不再依赖慢采样 300s 刷矿工池；30s 让钱包快速重试，配合失败秒切提高有效尝试密度）
 OFFER_CONTEND_COOLDOWN = 120    # OfferNonceUsed 矿工冷却（2 分钟）：offer nonce 已死，等矿工挂新 offer，别从陈旧快照立刻重选同一个白烧手续费
 CAPACITY_FULL_COOLDOWN = 900    # MinerCapacityFullyReserved 矿工冷却（15 分钟）：容量满，反复撞只白烧手续费
+OPEN_UNKNOWN_COOLDOWN = 900     # "offer open outcome unknown" 矿工冷却（15 分钟）：open tx 结果未知，等 finality 后余额判真，别立即重试白烧/双锁
 FEE_CONGESTION_FAIL_BACKOFF = 600  # fee>90x 拥堵期失败退避（10 分钟）：最高手续费档反复撞竞态/容量白烧，降频减少烧钱
 NOTIFY_FAUCET_COOLDOWN = 300
 NOTIFY_RECOVER_COOLDOWN = 21600
@@ -422,7 +425,7 @@ def fetch_fee_multiplier():
     54.5x→0.62~0.656, 49.7x→0.549, 16x→0.15。
     """
     env = dict(os.environ)
-    env["NODE_PATH"] = "/root/.local/share/flop-cli/0.12.2/node_modules"
+    env["NODE_PATH"] = "/root/.local/share/flop-cli/0.13.0/node_modules"
     node22 = f"{NODE_BIN}/node"
     try:
         r = subprocess.run([node22, f"{BASE}/flop_fee.cjs"],
@@ -613,8 +616,11 @@ def pick_miner_candidates(miners, bal_flop, limit=4, first_run=True, seed=None):
     return good[:limit]
 
 
-def run_inference(n, miner, min_escrow, endpoint, bal_before, model=MODEL):
-    """offer 通道跑一次 verified inference（走住宅 IP）。返回 (结算成功?, 净支出 FLOP)。"""
+def run_inference(n, miner, min_escrow, endpoint, bal_before, model=MODEL, fail_attempts=0):
+    """offer 通道跑一次 verified inference（走住宅 IP）。返回 (结算成功?, 净支出 FLOP)。
+
+    fail_attempts：本轮在此之前 open 失败（烧手续费、escrow 未锁）的次数，结算汇报拆账用（12-24）。
+    """
     # 托管额对齐检查：escrow = max(minEscrow, 0.5) × ESCROW_BUFFER（留 20% 缓冲挡矿工调价）
     bal_flop = bal_before / FLOP_UNIT if bal_before is not None else 0.0
     escrow = max(min_escrow, 0.5) * ESCROW_BUFFER
@@ -638,7 +644,7 @@ def run_inference(n, miner, min_escrow, endpoint, bal_before, model=MODEL):
     voucher_before = vch_before.get("agent") if vch_before else None
     sres = run_flop(n, args, timeout=300, via_proxy=True)
     if "settle_tx" in sres:
-        # gas 核算：结算后查余额，净支出 = 之前 - 之后（escrow 结算退回，只扣推理费+手续费）
+        # gas 核算：结算后查余额，net = 之前 - 之后（链上实测 escrow 全额结算消耗：矿工 85% + 协议费 15%，不退）
         time.sleep(5)
         bal_after = check_balance(n)
         bal_before_f = bal_before / FLOP_UNIT if bal_before is not None else None
@@ -671,15 +677,34 @@ def run_inference(n, miner, min_escrow, endpoint, bal_before, model=MODEL):
                       f"voucher 增量: {voucher_delta:.6f}（应 > 0）\n"
                       f"settle_tx: {sres.get('settle_tx', '')}")
             return "settled_no_voucher", net
+        # —— 本单成本拆解（12-24）：链上实测 offer 通道结算 escrow 全额消耗（minerPaid 85% + ValidatorFeeAccrued
+        # 14% + AuditFeeEarmarked 1%），不存在「escrow 退回」。net 余额差裹了本轮前置 open 失败的手续费，
+        # 拆成「本单净支出 = escrow + open 手续费」与「前置 open 失败烧手续费」两笔分别报。
+        open_fee = cur_open_fee if cur_open_fee else cur_fee_margin
+        try:
+            escrow_val = float(max_flop)
+        except Exception:
+            escrow_val = 0.0
+        unit_cost = escrow_val + open_fee   # 本单净支出（估算，不含前置失败损耗）
+        # G_n 反算（12-24）：凭证=G_n×2e-8，voucher_delta 是本单链上 mint 增量（同钱包串行下单，
+        # delta 即本单）；G_n=voucher_delta/2e-8，上报真实算力产出，闭环验证 prompt/参数改动的凭证收益。
+        gn = voucher_delta / GN_FACTOR if (voucher_delta is not None and voucher_delta > 0) else None
+        gn_s = f"{gn:.0f}" if gn is not None else "?"
+        vd_s = f"{voucher_delta:.6f}" if voucher_delta is not None else "?"
         log(f"[wallet-{n}] ✅ 结算成功 settle_tx={sres.get('settle_tx', '')[:40]} "
             f"verified_turns={sres.get('verified_turns')} "
-            f"余额 {bal_before_f}->{bal_after_f} 净支出={net}")
+            f"G_n={gn_s}凭证={vd_s}FLOP "
+            f"escrow={max_flop}全额结算(矿工85%+协议费15%) open手续费≈{open_fee:.3f} "
+            f"本单净支出≈{unit_cost:.3f} 余额 {bal_before_f}->{bal_after_f} 余额差={net}")
         _h = MINER_HISTORY.setdefault(miner, {"success": 0, "fail": 0})
         _h["success"] += 1
         rec = {"wallet": n, "miner": miner, "escrow": max_flop,
                "settle_tx": sres.get("settle_tx"), "verified_turns": sres.get("verified_turns"),
                "completion_tokens": sres.get("completion_tokens"),
+               "gn": gn, "voucher_delta": voucher_delta,
                "balance_before": bal_before_f, "balance_after": bal_after_f, "net_cost": net,
+               "escrow_paid": escrow_val, "open_fee": open_fee, "unit_cost": unit_cost,
+               "fail_attempts": fail_attempts,
                "ts": time.time()}
         if vch is not None:
             rec["vouchers"] = vch
@@ -696,13 +721,18 @@ def run_inference(n, miner, min_escrow, endpoint, bal_before, model=MODEL):
         if vch is not None and vch.get("agent") is not None:
             vch_line = (f"\nagent vouchers: {vch['agent']}"
                         + (f" (miner_inference: {vch['miner_inference']})" if vch.get("miner_inference") is not None else ""))
+        fail_line = ""
+        if fail_attempts > 0:
+            fail_line = f"\n前置 open 失败 {fail_attempts} 次烧手续费: ~{fail_attempts * open_fee:.3f} FLOP"
         tg_notify(f"✅ FLOP wallet-{n} 结算成功\n"
                   f"miner: {miner[:24]}...\n"
-                  f"escrow: {max_flop} FLOP\n"
-                  f"净支出: {net} FLOP（escrow 已退回）\n"
+                  f"escrow: {max_flop} FLOP（全额结算：矿工 85% + 协议费 15%）\n"
+                  f"open 手续费: ~{open_fee:.3f} FLOP\n"
+                  f"本单净支出: ~{unit_cost:.3f} FLOP（escrow + open 手续费）\n"
                   f"settle_tx: {sres.get('settle_tx', '')}\n"
                   f"verified_turns: {sres.get('verified_turns')}\n"
-                  f"余额: {bal_before_f} -> {bal_after_f}{vch_line}")
+                  f"G_n: {gn_s}（凭证 {vd_s} FLOP）\n"
+                  f"余额: {bal_before_f} -> {bal_after_f}{vch_line}{fail_line}")
         return "settled", net
     else:
         raw = json.dumps(sres, ensure_ascii=False)[:300]
@@ -719,6 +749,7 @@ def run_inference(n, miner, min_escrow, endpoint, bal_before, model=MODEL):
                 "bal_before": bal_before,   # wei（run_inference 入参，open 前余额）
                 "bal_locked": bal_locked,   # wei，timeout 后余额（escrow 已锁）
                 "escrow": escrow,           # FLOP，本次托管额
+                "miner": miner,             # 回查确认结局后记 MINER_HISTORY success/fail
             }
         # 快速失败分类（12-20）：OfferNonceUsed/CapacityFull 是烧手续费失败，矿工级短冷却防反复白烧
         if "refund" in blob:
@@ -731,14 +762,32 @@ def run_inference(n, miner, min_escrow, endpoint, bal_before, model=MODEL):
             log(f"[wallet-{n}] ⚡ MinerCapacityFullyReserved（矿工容量满）: miner={miner[:20]}...")
             return "capacity_full", None
         if "cooperative settlement" in blob or "reconciliation" in blob:
-            # 协作结算对账失败（cooperative settlement outcome unknown + RECONCILIATION 失败）：
-            # 通道开了、escrow 锁了、但矿工结算对账失败 → escrow 被 burned、voucher 只 mint 极小值。
-            # 同一矿工反复触发（12-20 实测 5Exezp/5ECKH 两个矿工 13/17 次烧 escrow），拉黑防反复白烧。
-            BLACKLIST[miner] = {"reason": "cooperative_settlement_unknown", "ts": time.time()}
-            _h = MINER_HISTORY.setdefault(miner, {"success": 0, "fail": 0})
-            _h["fail"] += 1
-            log(f"[wallet-{n}] ⛔ 拉黑矿工 {miner[:20]}...（协作结算对账失败，escrow burned）: {raw[:120]}")
-            return "failed", None
+            # 协作结算结果未知（cooperative settlement outcome unknown / RECONCILIATION_UNKNOWN）：
+            # 官方依据（flop-labs/network #1608/#2317/#151/#166/#3084）——这是「结算结果未知」，不是「escrow burned」。
+            # 真相：根因是公共 RPC 延迟 → 矿工 settle 时 attestation 新鲜窗口过期（AttestationStale），
+            # cooperative_settlement 报 RECONCILIATION_UNKNOWN；结局是 refund（escrow 到期全额退回，只损手续费，
+            # 官方 #2317 原文 "Escrows always refund at expiry - no funds at risk"）或延迟 settle（+2~30min 后 Settled 赚 voucher）。
+            # 同一矿工其他时段能正常 settle（#3084），非坏矿工。官方 #1608 维护者：「看到 RECONCILIATION_UNKNOWN
+            # 应读 finalized 区块再决定」，不当场判失败/拉黑。
+            # 正确处理 = 复用 settling 回查闭环，45min 后按 voucher 增量/余额回升确认 settled/refunded/锁死，
+            # 结局确认后才记 MINER_HISTORY；仅「锁死且 voucher=0」才 TG 通知需 reclaim。
+            bal_locked = check_balance(n)
+            log(f"[wallet-{n}] 结算结果未知（cooperative settlement unknown，escrow 待 settle/refund）: miner={miner[:20]}...")
+            return "settling", {
+                "ts": time.time(),
+                "voucher_baseline": voucher_before,
+                "bal_before": bal_before,
+                "bal_locked": bal_locked,
+                "escrow": escrow,
+                "miner": miner,
+            }
+        if "offer open outcome unknown" in blob or "reconcile this channel" in blob:
+            # offer open 结果未知（open tx 已发出但未等到链上确认，finality 前不可判）：
+            # 手续费大概率已烧（fee 照付）、escrow 可能锁也可能没锁、channel 可能建也可能没建。
+            # 官方语义 "reconcile at finality"——不立即重试（防双 escrow 锁/双烧手续费），
+            # 也不转 settling（大概率纯手续费蒸发）。矿工短冷却 + 停止本轮，下一轮余额已反映真实结果。
+            log(f"[wallet-{n}] ⚠️ offer open 结果未知（reconcile at finality，暂停本轮防白烧）: miner={miner[:20]}...")
+            return "open_unknown", None
         log(f"[wallet-{n}] 推理失败: {raw}")
         return "failed", None
 
@@ -783,7 +832,7 @@ def run_inference_retry(n, miners, bal_wei, max_tries=4, first_run=True):
     """选候选矿工依次试。返回 ("settled", net) / ("settling", None) / ("failed", None)。
     settled→成功；settling(timeout锁escrow)→停止等自然settle；failed(容量满)→换矿工试尽。
     """
-    global cur_fee_margin, cur_fee_mult, _last_fee_fetch
+    global cur_fee_margin, cur_fee_mult, cur_open_fee, _last_fee_fetch
     bal_flop = bal_wei / FLOP_UNIT
     # 决策前实时查 fee（60s 节流）：慢采样 300s 太粗，fee 分钟级波动会让预算按旧值放行、执行时烧钱锁死。
     # fee 门控已删（12-21）：fee 是日级双峰——高 fee 日整天贴 100x（12-16/19/21 实测 >=90x 占比 95%+），
@@ -797,6 +846,7 @@ def run_inference_retry(n, miners, bal_wei, max_tries=4, first_run=True):
         if _fee is not None:
             cur_fee_margin = min(FEE_MARGIN_MAX, max(FEE_MARGIN_MIN, _fee * FEE_VOLATILITY_BUFFER))
             cur_fee_mult = _mult
+            cur_open_fee = _fee   # 精确 open 手续费预估（无 buffer），拆账用
     # 厚钱包（余额>=FIRST_RUN_STRICT_BAL）不按 fee 数字门控（12-19 拍板）：长 prompt 下 fee 高只是
     # 「贵几倍买 voucher」，不是「烧手续费换尘埃」——settle 尘埃的根因是 8 token 极小计算量（12-18 长 prompt
     # 已修），非 fee 高。厚钱包交给 pick_miner_candidates 用实时 settle_rate 判下单：牌上有 sr>=0.5 好矿工
@@ -811,22 +861,31 @@ def run_inference_retry(n, miners, bal_wei, max_tries=4, first_run=True):
     if not candidates:
         log(f"[wallet-{n}] 无可用候选矿工（预算 {bal_flop - cur_fee_margin:.4f} FLOP 内）")
         return "failed", None
+    fail_attempts = 0   # 本轮 open 失败次数（烧手续费、escrow 未锁），结算汇报拆账用（12-24）
     for miner in candidates:
         m_addr, m_esc, m_sr, m_settled, m_model, m_ep = miner
         log(f"[wallet-{n}] 选矿工: {m_addr[:20]}... model={m_model} minEscrow={m_esc} "
             f"settle_rate={m_sr:.3f} settled={m_settled}")
-        status, net = run_inference(n, m_addr, m_esc, m_ep, bal_wei, m_model)
+        status, net = run_inference(n, m_addr, m_esc, m_ep, bal_wei, m_model, fail_attempts=fail_attempts)
         if status == "settled":
             return "settled", net
         if status == "settling":
             # escrow 已锁等矿工 settle，不换矿工不重试，本轮结束（透传 settling 回查基线到 main 收割分支）
             return "settling", net
+        if status in ("failed", "offer_contended", "capacity_full", "open_unknown"):
+            # open 失败（结果未知/offer 被抢/容量满/open 结果未知）：open tx 上链烧手续费、escrow 未锁，记一次失败损耗
+            fail_attempts += 1
         if status == "offer_contended":
             # offer nonce 已死：矿工短冷却，避免下一轮从陈旧快照立刻重选同一个白烧手续费
             MINER_COOLDOWN[m_addr] = {"until": time.time() + OFFER_CONTEND_COOLDOWN, "reason": "offer_contended"}
         elif status == "capacity_full":
             # 容量满：矿工短冷却（15 分钟），反复撞同一容量满矿工只白烧手续费
             MINER_COOLDOWN[m_addr] = {"until": time.time() + CAPACITY_FULL_COOLDOWN, "reason": "capacity_full"}
+        elif status == "open_unknown":
+            # open tx 结果未知：矿工短冷却 + 停止本轮（不换矿工重试），防双 escrow 锁/双烧手续费，
+            # 等 finality 后下一轮 main 循环按余额判真（escrow 锁了则余额少、纯手续费则只少手续费）
+            MINER_COOLDOWN[m_addr] = {"until": time.time() + OPEN_UNKNOWN_COOLDOWN, "reason": "open_unknown"}
+            return "failed", None
         # failed / settled_no_voucher / offer_contended / capacity_full：换下一个矿工，重查余额（open 手续费可能消耗），不足 0.5 停止
         b = check_balance(n)
         if b is None or b / FLOP_UNIT < min_infer_bal_dynamic():
@@ -852,7 +911,7 @@ def try_faucet(n, pg):
 
 
 def main():
-    global cur_fee_margin, cur_fee_mult
+    global cur_fee_margin, cur_fee_mult, cur_open_fee
     addrs = {n: wallet_addr(n) for n in WALLETS}
     log(f"=== 启动 FLOP 多钱包监督器（{len(WALLETS)} 钱包 × 各自住宅 IP）===")
     log(f"CLI={FLOP} indexer={INDEXER} 模型={MODEL}")
@@ -939,6 +998,7 @@ def main():
     if _fee is not None:
         cur_fee_margin = min(FEE_MARGIN_MAX, max(FEE_MARGIN_MIN, _fee * FEE_VOLATILITY_BUFFER))
         cur_fee_mult = _mult
+        cur_open_fee = _fee   # 精确 open 手续费预估（无 buffer），拆账用
         log(f"动态手续费: fee={_mult:.1f}x → FEE_MARGIN={cur_fee_margin:.3f}")
     else:
         cur_fee_margin = FEE_MARGIN
@@ -978,6 +1038,7 @@ def main():
             _mult, _fee = fetch_fee_multiplier()
             if _fee is not None:
                 cur_fee_margin = min(FEE_MARGIN_MAX, max(FEE_MARGIN_MIN, _fee * FEE_VOLATILITY_BUFFER))
+                cur_open_fee = _fee   # 精确 open 手续费预估（无 buffer），拆账用
                 if _mult != cur_fee_mult:
                     cur_fee_mult = _mult
                     log(f"慢采样手续费: fee={_mult:.1f}x → FEE_MARGIN={cur_fee_margin:.3f}")
@@ -1125,6 +1186,10 @@ def main():
             if delta is not None and delta > 0:
                 last_settle[n] = now
                 has_settled[n] = True
+                _m = info.get("miner")
+                if _m:
+                    _h = MINER_HISTORY.setdefault(_m, {"success": 0, "fail": 0})
+                    _h["success"] += 1
                 log(f"[wallet-{n}] ✅ 结算成功（timeout 后矿工 settle 确认，voucher 增量={delta:.6f}）")
                 tg_notify(f"✅ FLOP wallet-{n} 结算成功（timeout 后矿工 settle）\n"
                           f"voucher 增量: {delta:.6f}（此前 CLI timeout 显示结算中）")
@@ -1139,6 +1204,10 @@ def main():
 
             # 余额≈locked（不回升）：delta 明确 <=0 = 锁死；否则（查询失败/delta 无法算）重挂
             if delta is not None and delta <= 0 and bal_locked is not None:
+                _m = info.get("miner")
+                if _m:
+                    _h = MINER_HISTORY.setdefault(_m, {"success": 0, "fail": 0})
+                    _h["fail"] += 1
                 log(f"[wallet-{n}] ⛔ 结算超时未确认（escrow 锁死，需 reclaim）: "
                     f"voucher 增量={delta:.6f}，余额 {bal_locked / FLOP_UNIT:.4f} 未回升")
                 tg_notify(f"⛔ FLOP wallet-{n} 结算超时未确认，escrow 锁死需 reclaim\n"
